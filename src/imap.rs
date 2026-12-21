@@ -513,6 +513,19 @@ fn quote_mailbox(name: &str) -> String {
     format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+// imap 2.4.1 entrecomilla uid_mv, pero uid_copy escribe el argumento directamente.
+fn transfer_uid<T: std::io::Read + std::io::Write>(
+    session: &mut ::imap::Session<T>, uid: u32, remote: &str, can_move: bool,
+) -> Result<()> {
+    ensure!(!remote.is_empty() && !remote.contains(['\r','\n','\0']), "Nombre de carpeta inválido");
+    if can_move {
+        session.uid_mv(uid.to_string(), remote)?;
+    } else {
+        session.uid_copy(uid.to_string(), quote_mailbox(remote))?;
+    }
+    Ok(())
+}
+
 fn target_remote(
     session: &mut Session,
     db: &Connection,
@@ -706,10 +719,8 @@ fn process_operation(
                     let target = payload["target"].as_str().context("Falta el destino")?;
                     let remote = target_remote(session, db, me, target)?;
                     if remote != source {
-                        if capabilities.0 {
-                            session.uid_mv(uid.to_string(), quote_mailbox(&remote))?;
-                        } else {
-                            session.uid_copy(uid.to_string(), quote_mailbox(&remote))?;
+                        transfer_uid(session, uid, &remote, capabilities.0)?;
+                        if !capabilities.0 {
                             store_flag(session, uid, true, "\\Deleted")?;
                             expunge_uid(session, uid, capabilities)?;
                         }
@@ -1103,5 +1114,30 @@ fn pending_moves_are_scoped_and_cancellable() -> Result<()> {
     assert!(crate::mail::cancel_move(&db,&item).is_err());
     assert_eq!(db.query_row("SELECT count(*) FROM messages",[],|r|r.get::<_,i64>(0))?,4);
     assert_eq!(db.query_row("SELECT owner FROM mail_outbox",[],|r|r.get::<_,String>(0))?,"b");
+    Ok(())
+}
+
+#[test]
+fn gmail_trash_wire_commands() -> Result<()> {
+    use std::io::{Read, Write, Cursor};
+    use std::rc::Rc;
+    use std::cell::RefCell;
+    struct Wire(Cursor<Vec<u8>>, Rc<RefCell<Vec<u8>>>);
+    impl Read for Wire {
+        fn read(&mut self, buf:&mut [u8])->std::io::Result<usize>{self.0.read(buf)}
+    }
+    impl Write for Wire {
+        fn write(&mut self, buf:&[u8])->std::io::Result<usize>{self.1.borrow_mut().write(buf)}
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let bytes=Rc::new(RefCell::new(Vec::new()));
+    let wire=Wire(Cursor::new(b"a1 OK login\r\na2 OK moved\r\na3 OK copied\r\na4 NO failed\r\n".to_vec()),bytes.clone());
+    let mut session=::imap::Client::new(wire).login("test","test").map_err(|(e,_)|e)?;
+    transfer_uid(&mut session,12,"[Gmail]/Papelera",true)?;
+    transfer_uid(&mut session,13,"[Gmail]/Correo no deseado",false)?;
+    assert!(transfer_uid(&mut session,14,"[Gmail]/Papelera",true).is_err());
+    let sent=String::from_utf8(bytes.borrow().clone())?;
+    assert_eq!(sent.lines().nth(1),Some(r#"a2 UID MOVE 12 "[Gmail]/Papelera""#));
+    assert_eq!(sent.lines().nth(2),Some(r#"a3 UID COPY 13 "[Gmail]/Correo no deseado""#));
     Ok(())
 }
