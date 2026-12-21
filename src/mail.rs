@@ -115,13 +115,7 @@ impl Mail<'_> {
         };
         let user = env("SMTP_USER");
         if let Some(c) = account {
-            let credential = c.credential()?;
-            if c.token.is_some() {
-                transport = transport.authentication(vec![
-                    lettre::transport::smtp::authentication::Mechanism::Xoauth2,
-                ]);
-            }
-            transport = transport.credentials(Credentials::new(c.email, credential));
+            transport = transport.credentials(Credentials::new(c.email, c.password));
         } else if !user.is_empty() {
             transport = transport.credentials(Credentials::new(user, env("SMTP_PASSWORD")));
         }

@@ -2,15 +2,21 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.3.0
+## Descargar Brisa 1.4.0
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.3.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.3.0/brisa_1.3.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.3.0_amd64.deb` desde Descargas. |
-| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.3.0/brisa-1.3.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
+| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.4.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.4.0/brisa_1.4.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.4.0_amd64.deb` desde Descargas. |
+| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.4.0/brisa-1.4.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.3.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.4.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.4
+
+- Se retiran los proveedores Outlook, Hotmail, Live y Microsoft 365, que dependen de OAuth y de un Client ID de Microsoft Entra que el instalador no incluye.
+- Se eliminan las opciones de Microsoft Entra y el inicio de sesión OAuth. Se conservan Gmail, Yahoo Mail, iCloud Mail, GMX, mail.com, AOL Mail y la configuración manual IMAP/SMTP.
+- Las cuentas, los mensajes y los documentos existentes no se modifican.
 
 ## Novedades de la versión 1.3
 
@@ -44,8 +50,9 @@ Las capturas usan datos de prueba. Los instaladores se entregan vacíos.
 Escribe tu dirección y pulsa **Continuar**. Brisa detecta el proveedor por el dominio. Para dominios propios, elige el servicio o introduce los servidores manualmente. También puedes crear un buzón local. La instalación empieza vacía.
 
 - **Gmail, Yahoo, AOL e iCloud** usan contraseñas de aplicación cuando la cuenta las admite.
-- **Outlook, Hotmail, Live y Microsoft 365** usan OAuth en el navegador. Necesitas un ID público de cliente de Microsoft Entra. El instalador no incluye uno.
-- **GMX, mail.com y otros proveedores** requieren acceso IMAP y SMTP habilitado.
+- **GMX, mail.com y otros proveedores compatibles** requieren acceso IMAP y SMTP habilitado.
+- **Configuración manual** permite indicar los servidores IMAP y SMTP de cualquier proveedor que admita contraseña de aplicación.
+- **Outlook, Hotmail, Live y Microsoft 365 no están disponibles**: requieren OAuth y no hay un Client ID de Microsoft Entra incluido.
 
 Consulta la [guía de configuración por proveedor y migración](Guia-Brisa.txt) antes de conectar tu cuenta.
 
@@ -53,7 +60,7 @@ Consulta la [guía de configuración por proveedor y migración](Guia-Brisa.txt)
 
 1. La primera conexión de cada cuenta importa hasta los **100 mensajes más recientes** de INBOX.
 2. Mientras Brisa esté abierta y conectada, revisa el correo **cada dos minutos**. También puedes pulsar **Actualizar**.
-3. Al volver a abrir Brisa, pulsa **Conectar cuenta**. Brisa recuerda el último identificador procesado y recupera todos los mensajes nuevos, aunque superen los 100. Las credenciales y los tokens solo duran la sesión.
+3. Al volver a abrir Brisa, pulsa **Conectar cuenta**. Brisa recuerda el último identificador procesado y recupera todos los mensajes nuevos, aunque superen los 100. Las credenciales solo duran la sesión.
 
 Se omiten los mensajes de más de 12 MiB. El estado de lectura se importa al recibir el correo. Los cambios de lectura, las etiquetas y el borrado se quedan en el equipo. La aplicación no replica otras carpetas del servidor.
 
@@ -68,7 +75,7 @@ Usa **Crear copia** antes de actualizar y cierra Brisa al instalar. Los perfiles
 | Windows | `%LOCALAPPDATA%\Brisa\datos\brisa.sqlite` |
 | Linux | `$XDG_DATA_HOME/brisa/brisa.sqlite` o `~/.local/share/brisa/brisa.sqlite` |
 
-[Descargas de la versión anterior](downloads/v1.2.0)
+[Descargas de la versión anterior](downloads/v1.3.0)
 
 ## Compilar
 

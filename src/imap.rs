@@ -13,23 +13,11 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const LIMIT: usize = 12 * 1024 * 1024;
 type Batch = Vec<(u32, Option<(Vec<u8>, bool)>)>;
 
-struct Bearer<'a>(&'a str, &'a str);
-impl ::imap::Authenticator for Bearer<'_> {
-    type Response = String;
-    fn process(&self, challenge: &[u8]) -> String {
-        if challenge.is_empty() {
-            format!("user={}\x01auth=Bearer {}\x01\x01", self.0, self.1)
-        } else {
-            String::new()
-        }
-    }
-}
 pub fn login(
     host: &str,
     port: u16,
     user: &str,
     password: &str,
-    oauth: bool,
 ) -> Result<::imap::Session<native_tls::TlsStream<TcpStream>>> {
     ensure!(port != 0, "Puerto incorrecto");
     let tcp = (host, port)
@@ -43,12 +31,9 @@ pub fn login(
         .map_err(|_| anyhow!("Error TLS"))?;
     let mut client = ::imap::Client::new(tls);
     client.read_greeting()?;
-    if oauth {
-        client.authenticate("XOAUTH2", &Bearer(user, password))
-    } else {
-        client.login(user, password)
-    }
-    .map_err(|_| anyhow!("El servidor rechazó el acceso."))
+    client
+        .login(user, password)
+        .map_err(|_| anyhow!("El servidor rechazó el acceso."))
 }
 
 pub fn enabled(me: &str) -> bool {
@@ -110,11 +95,8 @@ fn enqueue(db: &Connection, source: &str, mut ids: Vec<u32>) -> Result<Vec<u32>>
     Ok(queue)
 }
 fn connect(me: &str) -> Result<(::imap::Session<native_tls::TlsStream<TcpStream>>, String)> {
-    let (host, user, password, port, oauth) = if let Some(c) = crate::setup::session(me) {
-        {
-            let secret = c.credential()?;
-            (c.imap, c.imap_user, secret, 993u16, c.token.is_some())
-        }
+    let (host, user, password, port) = if let Some(c) = crate::setup::session(me) {
+        (c.imap, c.imap_user, c.password, 993u16)
     } else {
         (
             env::var("IMAP_HOST")?.to_lowercase(),
@@ -123,10 +105,9 @@ fn connect(me: &str) -> Result<(::imap::Session<native_tls::TlsStream<TcpStream>
             env::var("IMAP_PORT")
                 .unwrap_or_else(|_| "993".into())
                 .parse::<u16>()?,
-            false,
         )
     };
-    let mut session = login(&host, port, &user, &password, oauth)?;
+    let mut session = login(&host, port, &user, &password)?;
     let validity = session
         .examine("INBOX")?
         .uid_validity

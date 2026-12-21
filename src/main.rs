@@ -8,7 +8,6 @@ mod inbox;
 mod library;
 mod look;
 mod mail;
-mod microsoft;
 mod pdf;
 mod provider;
 mod setup;

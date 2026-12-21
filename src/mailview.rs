@@ -422,7 +422,6 @@ fn remote(src: &str) -> Option<Url> {
     (u.scheme() == "https" && u.port().is_none() && u.domain().is_some()).then_some(u)
 }
 fn fetch(url: Url) -> Option<Vec<u8>> {
-    use oauth2::reqwest;
     let domain = url.domain()?;
     let addr = (domain, 443)
         .to_socket_addrs()

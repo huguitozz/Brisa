@@ -1,4 +1,4 @@
-BRISA 1.3  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.4  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -14,7 +14,7 @@ Primera cuenta
 --------------
 Escribe tu correo y pulsa Continuar. Comprueba el proveedor y el servidor antes de introducir credenciales. Para dominios propios elige el servicio en el desplegable. La detección es local por dominio. No consulta registros DNS para identificar proveedores.
 
-Brisa verifica la bandeja de entrada y SMTP sin enviar mensajes de prueba. Las credenciales y los tokens solo se mantienen en memoria durante la sesión. Al volver a abrir Brisa, pulsa Conectar cuenta para reanudar la conexión. «Usar sin conexión» permite guardar la dirección sin autenticarla. «Buzón local» permite intercambiar mensajes entre perfiles @local. Documentos también funciona sin conexión.
+Brisa verifica la bandeja de entrada y SMTP sin enviar mensajes de prueba. Las credenciales solo se mantienen en memoria durante la sesión. Al volver a abrir Brisa, pulsa Conectar cuenta para reanudar la conexión. «Usar sin conexión» permite guardar la dirección sin autenticarla. «Buzón local» permite intercambiar mensajes entre perfiles @local. Documentos también funciona sin conexión.
 
 Gmail
 -----
@@ -25,19 +25,6 @@ Yahoo Mail y AOL
 Yahoo: abre https://login.yahoo.com/account/security y genera una contraseña de aplicación para Brisa.
 AOL: consulta https://help.aol.com/articles/create-and-manage-app-password y genera la contraseña en Seguridad de la cuenta.
 Elige tu proveedor y usa la contraseña generada. Si el proveedor impide crearla, la conexión no está disponible.
-
-Outlook.com, Hotmail, Live y Microsoft 365
-------------------------------------------
-El acceso utiliza OAuth 2.0 y el navegador. El paquete no lleva una aplicación registrada de Microsoft Entra. Necesitas un ID público de cliente de una aplicación de escritorio que controles o que te proporcione tu administrador para Brisa. No pegues secretos de cliente ni tu contraseña de Microsoft en Brisa.
-
-1. En Outlook.com habilita IMAP desde Configuración > Correo > Reenvío e IMAP. En Microsoft 365, pide que comprueben los permisos de IMAP y SMTP AUTH del buzón. Selecciona Microsoft 365 para cuentas de trabajo con dominio propio.
-2. Si tienes permiso para registrar aplicaciones, entra en https://entra.microsoft.com/ y abre Registros de aplicaciones > Nuevo registro. Elige un nombre y admite cuentas de cualquier directorio organizativo y cuentas personales de Microsoft. Si no tienes acceso a un directorio con este permiso necesitarás la ayuda de su administrador.
-3. En Autenticación añade la plataforma Aplicaciones móviles y de escritorio. Configura http://localhost como URI de redirección. Brisa usa un puerto temporal en el equipo para completar la autorización.
-4. En Permisos de API revisa los permisos delegados de Exchange Online IMAP.AccessAsUser.All y SMTP.Send. Brisa solicita también offline_access para renovar la sesión mientras esté abierta. Si tu organización exige consentimiento del administrador, solicítalo.
-5. Copia el ID de aplicación (cliente) de Información general, pégalo en Brisa y pulsa Iniciar sesión con Microsoft. Autoriza la misma dirección en el navegador. Solo se recuerda el ID público tras verificar la conexión. También puedes definir BRISA_MICROSOFT_CLIENT_ID antes de iniciar Brisa.
-Ayuda: https://learn.microsoft.com/entra/identity-platform/scenario-desktop-app-registration
-https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth
-https://support.microsoft.com/es-es/outlook/pop-imap-and-smtp-settings-for-outlook-com
 
 iCloud Mail
 -----------
@@ -53,6 +40,8 @@ https://support.mail.com/premium/imap/server.html
 Otros dominios
 --------------
 Selecciona Configuración manual y escribe los nombres de servidor que indique tu proveedor, sin prefijos ni rutas. IMAP usa TLS en 993. SMTP admite TLS en 465 o STARTTLS en 587. El usuario es la dirección completa. Se requiere que el servicio admita la autenticación por contraseña para aplicaciones externas.
+
+Outlook, Hotmail, Live y Microsoft 365 no están disponibles en esta versión porque requieren OAuth y no se incluye un Client ID de Microsoft Entra.
 
 Sincronización
 --------------

@@ -20,7 +20,6 @@ pub struct Account {
     pub imap: String,
     pub smtp: String,
     pub port: u16,
-    pub token: Option<crate::microsoft::Session>,
     pub imap_user: String,
 }
 static SESSIONS: LazyLock<Mutex<HashMap<String, Account>>> = LazyLock::new(Default::default);
@@ -28,26 +27,18 @@ pub fn session(email: &str) -> Option<Account> {
     SESSIONS.lock().ok()?.get(email).cloned()
 }
 impl Account {
-    pub fn credential(&self) -> anyhow::Result<String> {
-        match &self.token {
-            Some(t) => crate::microsoft::access(t),
-            None => Ok(self.password.clone()),
-        }
-    }
     fn verify(&mut self) -> anyhow::Result<()> {
         use lettre::transport::smtp::authentication::Credentials;
-        let pass = self.credential()?;
         let mut inbox = match crate::imap::login(
             &self.imap,
             993,
             &self.imap_user,
-            &pass,
-            self.token.is_some(),
+            &self.password,
         ) {
             Ok(inbox) => inbox,
             Err(_) if self.imap == "imap.mail.me.com" && self.imap_user != self.email => {
                 self.imap_user = self.email.clone();
-                crate::imap::login(&self.imap, 993, &self.email, &pass, false)?
+                crate::imap::login(&self.imap, 993, &self.email, &self.password)?
             }
             Err(e) => return Err(e),
         };
@@ -58,16 +49,9 @@ impl Account {
         } else {
             lettre::SmtpTransport::starttls_relay(&self.smtp)?
         };
-        let relay = if self.token.is_some() {
-            relay.authentication(vec![
-                lettre::transport::smtp::authentication::Mechanism::Xoauth2,
-            ])
-        } else {
-            relay
-        };
         let smtp = relay
             .port(self.port)
-            .credentials(Credentials::new(self.email.clone(), pass))
+            .credentials(Credentials::new(self.email.clone(), self.password.clone()))
             .timeout(Some(Duration::from_secs(18)))
             .build();
         anyhow::ensure!(smtp.test_connection()?, "No se pudo validar SMTP");
@@ -87,7 +71,6 @@ pub struct Setup {
     error: String,
     waiting: Option<mpsc::Receiver<Result<Account, String>>>,
     provider: Option<Provider>,
-    client_id: String,
     cancel: Arc<AtomicBool>,
     started: Option<f64>,
 }
@@ -145,17 +128,6 @@ impl Setup {
         let provider = self.provider.unwrap_or_else(|| Provider::detect(&addr));
         if !self.details {
             self.provider = Some(provider);
-            self.client_id = std::env::var("BRISA_MICROSOFT_CLIENT_ID")
-                .ok()
-                .or_else(|| {
-                    db.query_row(
-                        "SELECT id FROM oauth_config WHERE service='microsoft'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                })
-                .unwrap_or_default();
             self.details = true;
             ctx.request_repaint();
             return false;
@@ -169,13 +141,7 @@ impl Setup {
         } else {
             provider.servers()
         };
-        let client_id = self.client_id.trim().to_owned();
-        if provider.oauth() {
-            if !crate::microsoft::valid_id(&client_id) {
-                self.error="Hace falta el ID público de aplicación de Microsoft Entra. Consulta la guía instalada con Brisa.".into();
-                return false;
-            }
-        } else if imap.is_empty() || smtp.is_empty() || self.password.trim().is_empty() {
+        if imap.is_empty() || smtp.is_empty() || self.password.trim().is_empty() {
             self.error = "Completa los servidores y la contraseña de aplicación.".into();
             return false;
         }
@@ -190,7 +156,6 @@ impl Setup {
             imap: imap.into(),
             smtp: smtp.into(),
             port,
-            token: None,
         };
         if matches!(provider, Provider::Gmail | Provider::Yahoo | Provider::Aol) {
             account.password.retain(|c| !c.is_whitespace());
@@ -202,16 +167,12 @@ impl Setup {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<Account, String> {
-                if provider.oauth() {
-                    account.token = Some(
-                        crate::microsoft::authorize(client_id, &account.email, &cancel)
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
                 if cancel.load(Ordering::Acquire) {
                     return Err("Cancelado".into());
                 }
-                account.verify().map_err(|_| if provider.oauth(){"Microsoft no permitió IMAP o SMTP. Comprueba los permisos, la cuenta elegida y el acceso al buzón.".to_string()}else{"No se pudo validar la conexión IMAP y SMTP. Comprueba la red y los ajustes de tu cuenta.".to_string()})?;
+                account.verify().map_err(|_| {
+                    "No se pudo validar la conexión IMAP y SMTP. Comprueba la red y los ajustes de tu cuenta.".to_string()
+                })?;
                 Ok(account)
             })();
             let _ = tx.send(result);
@@ -223,13 +184,6 @@ impl Setup {
         if let Some(rx) = &self.waiting {
             match rx.try_recv() {
                 Ok(Ok(account)) => {
-                    if account.token.is_some() {
-                        let _=db.execute("CREATE TABLE IF NOT EXISTS oauth_config(service TEXT PRIMARY KEY,id TEXT)",[]);
-                        let _ = db.execute(
-                            "INSERT OR REPLACE INTO oauth_config VALUES('microsoft',?)",
-                            [self.client_id.trim()],
-                        );
-                    }
                     self.waiting = None;
                     if self.save(db, &account.email) {
                         SESSIONS
@@ -272,7 +226,7 @@ impl Setup {
             ui.label(RichText::new("Elige cómo quieres usar el correo en este equipo.").color(look::muted()));
             ui.add_space(6.);
             if self.waiting.is_some(){
-                ui.spinner();ui.label(if self.provider.is_some_and(|p|p.oauth()){"Completa el acceso en Microsoft. Brisa comprobará el correo."}else{"Comprobando IMAP y SMTP…"});
+                ui.spinner();ui.label("Comprobando IMAP y SMTP…");
                 if ui.button("Cancelar").clicked(){self.cancel.store(true,Ordering::Release);self.waiting=None;}
                 return;
             }
@@ -323,17 +277,12 @@ impl Setup {
                         let (i,s,p)=selected.servers();
                         ui.label(RichText::new(format!("{i} · 993   /   {s} · {p}")).size(13.).color(look::muted()));
                     }
-                    if selected.oauth(){
-                        enter=field(ui,"ID de aplicación (cliente) de Microsoft Entra",&mut self.client_id,false);
-                        ui.hyperlink_to("Abrir Microsoft Entra","https://entra.microsoft.com/");
-                    }else{
-                        enter=field(ui,"Contraseña de aplicación",&mut self.password,true);
-                    }
-                    ui.label(RichText::new("Las contraseñas y los tokens solo se conservan durante esta sesión.").size(13.));
+                    enter=field(ui,"Contraseña de aplicación",&mut self.password,true);
+                    ui.label(RichText::new("Las contraseñas solo se conservan durante esta sesión.").size(13.));
                 }
                 if !self.error.is_empty(){ui.colored_label(look::text(C::from_rgb(185,42,60)),&self.error);}
                 ui.add_space(3.);
-                let label=if self.local{"Crear buzón"}else if self.offline{"Añadir dirección"}else if self.details&&self.provider.is_some_and(|p|p.oauth()){"Iniciar sesión con Microsoft"}else if self.details{"Conectar cuenta"}else{"Continuar"};
+                let label=if self.local{"Crear buzón"}else if self.offline{"Añadir dirección"}else if self.details{"Conectar cuenta"}else{"Continuar"};
                 if ui.add_sized([424.,40.],egui::Button::new(RichText::new(label).color(C::WHITE).size(16.)).fill(BLUE).corner_radius(10)).clicked()||enter{
                     if self.submit(ctx,db){result=Some(true);}
                 }
