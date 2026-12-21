@@ -2,15 +2,23 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.6.0
+## Descargar Brisa 1.6.1
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.6.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.6.0/brisa_1.6.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.6.0_amd64.deb` desde Descargas. |
-| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.6.0/brisa-1.6.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
+| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.1/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.1/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.1_amd64.deb`. |
+| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.1/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3, GTK 3, libappindicator, D-Bus, libxdo y un entorno gráfico con OpenGL. El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.1/chunks](downloads/v1.6.1/chunks).
+
+Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.1/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.6.1
+
+- Corrige el arranque en Arch Linux/Omarchy y otros escritorios sin `libxdo.so.3` ni AppIndicator.
+- La bandeja en Linux utiliza StatusNotifierItem por D-Bus, compatible con paneles como Waybar y KDE. Si el panel no ofrece bandeja, la aplicación sigue funcionando y cerrar la ventana sale normalmente.
+- El instalador TAR.XZ comprueba las bibliotecas necesarias y muestra las que faltan antes de reemplazar la aplicación. La corrección conserva los datos y las funciones de la versión 1.6.0.
 
 ## Novedades de la versión 1.6.0
 
@@ -22,7 +30,7 @@ La versión 1.6.0 aplica los tres bloques completos: correo, documentos y genera
 - **Sesión segura y OAuth**: si marcas recordar sesión, la contraseña o los tokens viven solo en el llavero del sistema (Windows Credential Manager o Secret Service en Linux), nunca en SQLite. OAuth 2.0 con PKCE está disponible para Gmail, Microsoft y Yahoo/AOL, pero Brisa no incluye Client IDs ajenos: registra tu propia aplicación de escritorio y pega su Client ID público. Outlook/Hotmail/Live/Microsoft 365 vuelven como proveedor con ese requisito.
 - **Redacción completa**: Para/CC/CCO, responder, responder a todos y reenviar, firma, nombre visible, Reply-To, contactos con autocompletado, plantillas de correo, formato sencillo, vista previa y autoguardado de borradores.
 - **Organización**: hilos agrupados, bandeja unificada de todas las cuentas, etiquetas, búsquedas guardadas, reglas por remitente/destinatario/asunto/cuerpo/etiqueta/adjuntos, posponer, recordatorio si no responden, enviar más tarde y deshacer envío.
-- **Escritorio y atajos**: notificaciones del sistema, icono en la bandeja con contador de no leídos, cerrar a la bandeja y atajos (C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R/A/F responder/responder a todos/reenviar, Supr papelera, Ctrl+K buscar). En Linux, bandeja y llavero pueden requerir GTK/libappindicator y un servicio Secret Service como GNOME Keyring o KWallet.
+- **Escritorio y atajos**: notificaciones del sistema, icono en la bandeja con contador de no leídos, cerrar a la bandeja y atajos (C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R/A/F responder/responder a todos/reenviar, Supr papelera, Ctrl+K buscar). En Linux, la bandeja requiere un panel con StatusNotifierItem y el llavero usa un servicio Secret Service como GNOME Keyring o KWallet.
 - **Seguridad visible**: avisos de autenticación SPF/DKIM/DMARC, Reply-To en otro dominio, remitentes que imitan marcas, urgencia con enlaces/adjuntos, punycode y adjuntos peligrosos o con doble extensión. Vista previa segura de imágenes, texto, ZIP y EML sin ejecutar el adjunto; remitentes de confianza pueden cargar imágenes externas automáticamente. Exportación del mensaje como `.eml`. No incluye PGP.
 - Se mantiene el **buscador con filtros y operadores** ya publicado en desarrollo: ámbito, campo, fecha, destacados, adjuntos, orden, frases entre comillas y búsqueda sin acentos.
 
@@ -124,14 +132,14 @@ Usa **Configuración** para crear una copia cifrada con contraseña antes de act
 
 ## Compilar
 
-Usa Rust 1.88 o posterior con Cargo y un compilador de C. En Linux instala también pkg-config, OpenSSL, GTK 3, libappindicator y D-Bus (por ejemplo `libgtk-3-dev libappindicator3-dev libdbus-1-dev libxdo-dev libssl-dev` en Debian/Ubuntu), necesarios para la bandeja del sistema y el llavero Secret Service.
+Usa Rust 1.88 o posterior con Cargo y un compilador de C. En Linux instala también pkg-config y las cabeceras de OpenSSL y D-Bus (por ejemplo `libdbus-1-dev libssl-dev` en Debian/Ubuntu). La bandeja utiliza D-Bus directamente y prescinde de GTK, AppIndicator y libxdo.
 
 ```sh
 cargo test --locked
 cargo build --release --locked
 ```
 
-Para generar ambos paquetes desde Linux x86_64 instala dpkg, tar y xz, y ejecuta `sh packaging/linux.sh`. Para compilar Windows desde Linux instala MinGW-w64 con windres y NSIS 3 con soporte Unicode.
+Para generar los paquetes Linux desde Linux x86_64 instala dpkg, tar y xz, y ejecuta `sh packaging/linux.sh`. Para compilar Windows desde Linux instala MinGW-w64 con windres y NSIS 3 con soporte Unicode.
 
 ```sh
 rustup target add x86_64-pc-windows-gnu

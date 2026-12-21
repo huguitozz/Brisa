@@ -1,4 +1,4 @@
-BRISA 1.6.0  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.1  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -9,6 +9,8 @@ La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se 
 Si usabas la edición portátil, pulsa «Configuración > Crear copia de seguridad» en la antigua y ciérrala. Instala Brisa sin abrirla al terminar. Pulsa Win+R, escribe %LOCALAPPDATA% y entra en Brisa\datos. Crea estas dos carpetas si faltan. Copia allí la copia de seguridad con el nombre brisa.sqlite. No sobrescribas datos existentes. Si ya abriste la nueva edición, ciérrala y mueve su carpeta datos a otro sitio antes de restaurar. Conserva el original.
 
 En Debian 13 o Ubuntu 24.04 x64 instala el paquete .deb. En otras distribuciones compatibles con glibc 2.39 y OpenSSL 3, extrae el archivo tar.xz y abre una terminal en la carpeta brisa. Ejecuta ./instalar-linux.sh sin sudo. Para quitarlo usa ./instalar-linux.sh --desinstalar. La carpeta de datos es $XDG_DATA_HOME/brisa o ~/.local/share/brisa. Si vienes de la edición portátil, cierra ambos programas y guarda una copia anterior como brisa.sqlite en esa carpeta sin sobrescribir tus datos.
+
+La versión 1.6.1 elimina los requisitos libxdo, GTK y AppIndicator de la bandeja. Si no abre desde el menú, ejecuta ~/.local/bin/brisa (instalación TAR.XZ) o brisa (DEB) en una terminal. El instalador avisa de bibliotecas ausentes.
 
 Primera cuenta
 --------------
@@ -61,7 +63,7 @@ Correo avanzado
 ---------------
 Redacta con Para/CC/CCO, responder, responder a todos y reenviar, firma, nombre visible, Reply-To, contactos con autocompletado, plantillas, formato sencillo, vista previa y autoguardado de borradores. Organiza con hilos agrupados, etiquetas, búsquedas guardadas y reglas (remitente, destinatario, asunto, cuerpo, etiqueta o adjuntos; acciones como etiquetar, destacar, archivar, papelera, spam, mover, posponer o silenciar). Posponer devuelve el correo a Recibidos sin leer; el recordatorio avisa si nadie responde en el hilo; enviar más tarde y deshacer envío usan la carpeta Programados.
 
-Ajustes de correo controla notificaciones, icono en la bandeja con contador, cerrar a la bandeja, hilos, bandeja unificada por defecto, segundos para deshacer envío, firma, reglas, plantillas, contactos, remitentes de confianza, carpetas del servidor y búsquedas guardadas. Atajos: C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R responder, A responder a todos, F reenviar, Supr papelera, Ctrl+K buscar. En Linux la bandeja y el llavero pueden requerir GTK/libappindicator y Secret Service (GNOME Keyring o KWallet).
+Ajustes de correo controla notificaciones, icono en la bandeja con contador, cerrar a la bandeja, hilos, bandeja unificada por defecto, segundos para deshacer envío, firma, reglas, plantillas, contactos, remitentes de confianza, carpetas del servidor y búsquedas guardadas. Atajos: C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R responder, A responder a todos, F reenviar, Supr papelera, Ctrl+K buscar. En Linux la bandeja usa StatusNotifierItem mediante D-Bus; cuando no existe un panel compatible, cerrar la ventana sale normalmente. El llavero requiere Secret Service (GNOME Keyring o KWallet).
 
 Seguridad: Brisa avisa de fallos SPF/DKIM/DMARC, Reply-To en otro dominio, remitentes que imitan marcas, urgencia con enlaces o adjuntos, punycode y adjuntos peligrosos o con doble extensión. La vista previa segura muestra imágenes, texto, contenido ZIP y EML sin ejecutar el adjunto, con su SHA-256. Solo los remitentes de confianza que marques cargan imágenes externas automáticamente. Puedes exportar un mensaje como .eml. No hay PGP.
 

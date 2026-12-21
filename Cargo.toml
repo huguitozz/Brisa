@@ -1,6 +1,6 @@
 [package]
 name = "brisa"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2024"
 rust-version = "1.88"
 
@@ -28,7 +28,6 @@ tempfile="3"
 spellbook="0.4"
 keyring={version="3",features=["windows-native","sync-secret-service"]}
 notify-rust="4"
-tray-icon="0.21"
 sha2="0.10"
 getrandom="0.3"
 chacha20poly1305="0.10"
@@ -37,3 +36,9 @@ argon2="0.5"
 [profile.release]
 opt-level=1
 strip=true
+
+[target.'cfg(windows)'.dependencies]
+tray-icon="0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni={version="=0.3.2",default-features=false,features=["async-io","blocking"]}

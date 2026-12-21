@@ -656,7 +656,7 @@ impl eframe::App for Brisa {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
         }
-        if let Some(action) = self.desktop.poll() {
+        if let Some(action) = self.desktop.poll(ctx) {
             match action {
                 desktop::TrayAction::Open => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -747,7 +747,7 @@ impl eframe::App for Brisa {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.mail.close_to_tray && !self.quit_requested {
+            if self.mail.close_to_tray && self.desktop.ready() && !self.quit_requested {
                 match self.flush() {
                     Ok(()) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -859,6 +859,7 @@ fn main() -> Result<()> {
     let contrast = general::get(&db, "contrast").as_deref() == Some("1");
     look::set_contrast(contrast);
     general::log_event(&dir, "Brisa iniciado");
+
     account::restore_sessions(&db);
     let has_account = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM active_profile WHERE id=1)",
