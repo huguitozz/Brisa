@@ -1,4 +1,4 @@
-BRISA 1.6.3  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.4  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -101,3 +101,4 @@ Actualizar todo (Ctrl+R) reintenta cambios y sincroniza todas las cuentas conect
 Configuración > Gestionar cuentas permite eliminar los datos de una cuenta en este equipo. Los documentos se conservan.
 Documentos refresca la lista local automáticamente. Vaciar papelera elimina los documentos que contiene y sus historiales tras confirmar.
 En Revisar movimiento se puede cancelar un reintento sin borrar el correo ni cambiar el servidor.
+En Configuración, Transparencia del fondo ajusta el cristal de la ventana del 0 al 75 %. El desenfoque depende del compositor del sistema.

@@ -285,6 +285,13 @@ impl Brisa {
                             ctx.set_zoom_factor(self.scale);
                         }
                     });
+                    let mut alpha=look::transparency();
+                    if ui.add_enabled(!self.contrast,egui::Slider::new(&mut alpha,0..=75).suffix("%").text("Transparencia del fondo")).changed(){
+                        look::set_transparency(alpha);
+                        if let Err(e)=general::set(&self.db,"glass_percent",&alpha.to_string()){self.notice=e.to_string();}
+                        ctx.request_repaint();
+                    }
+                    ui.small("0 % deja el fondo opaco. El desenfoque depende del escritorio. Con contraste alto se desactiva la transparencia.");
                     if ui
                         .checkbox(&mut self.contrast, "Contraste alto")
                         .changed()
@@ -606,6 +613,8 @@ impl Brisa {
     }
 }
 impl eframe::App for Brisa {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32;4] { [0.;4] }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.set_zoom_factor(self.scale);
         if let Some(rx) = &self.update_rx {
@@ -903,6 +912,7 @@ fn main() -> Result<()> {
         .clamp(0.8, 1.6);
     let contrast = general::get(&db, "contrast").as_deref() == Some("1");
     look::set_contrast(contrast);
+    look::set_transparency(general::get(&db,"glass_percent").and_then(|v|v.parse().ok()).unwrap_or(50));
     general::log_event(&dir, "Brisa iniciado");
 
     account::restore_sessions(&db);
@@ -913,6 +923,7 @@ fn main() -> Result<()> {
     )?;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_transparent(true)
             .with_icon(look::icon())
             .with_inner_size([1240., 790.])
             .with_min_inner_size([900., 600.]),

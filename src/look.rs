@@ -265,8 +265,16 @@ pub fn action(ui:&mut egui::Ui,title:&str)->egui::Response {
 
 // El fondo se interpola en una malla fija. No se lee el escritorio ni se
 // recalculan filtros de desenfoque para cada fila al desplazar la lista.
+thread_local! { static GLASS: Cell<u8> = const { Cell::new(50) }; }
+pub fn transparency()->u8 { GLASS.get() }
+pub fn set_transparency(value:u8){ GLASS.set(value.min(75)); }
+pub fn layer(color:C, opacity:f32)->C {
+    if contrast() || transparency()==0 {return color;}
+    C::from_rgba_unmultiplied(color.r(),color.g(),color.b(),(255.*opacity.clamp(0.,1.)).round() as u8)
+}
 pub fn backdrop(ctx:&egui::Context) {
     if contrast(){return;}
+    let opacity=1.-f32::from(transparency())/100.;
     let rect=ctx.screen_rect();
     let mut mesh=egui::Mesh::default();
     let n=20u32;
@@ -283,7 +291,7 @@ pub fn backdrop(ctx:&egui::Context) {
                 let w=(-9.0*((u-cx).powi(2)+(v-cy).powi(2))).exp();
                 color=crate::mix(color..=tint,w);
             }
-            mesh.colored_vertex(rect.min+vec2(u*rect.width(),v*rect.height()),color);
+            mesh.colored_vertex(rect.min+vec2(u*rect.width(),v*rect.height()),layer(color,opacity));
             if x<n && y<n {
                 let a=y*(n+1)+x;
                 mesh.add_triangle(a,a+1,a+n+1);
@@ -296,8 +304,8 @@ pub fn backdrop(ctx:&egui::Context) {
 
 pub fn glass(opaque:bool)->egui::Frame {
     let tint=if contrast(){panel()} else {
-        choose(C::from_white_alpha(if opaque{215}else{148}),
-            C::from_rgba_unmultiplied(23,34,56,if opaque{202}else{144}))
+        choose(C::from_white_alpha(if opaque{114}else{58}),
+            C::from_rgba_unmultiplied(23,34,56,if opaque{103}else{49}))
     };
     egui::Frame::new().fill(tint).corner_radius(19)
         .stroke(egui::Stroke::new(1.,if contrast(){line()}else{choose(C::from_white_alpha(232),C::from_white_alpha(44))}))
@@ -321,4 +329,17 @@ pub fn glint(ui:&egui::Ui,response:&egui::Response) {
         let a=(1.-(x-cx).abs()/r.width()*1.8).max(0.);
         p.line_segment([egui::pos2(x,r.top()+0.6),egui::pos2(egui::lerp(start..=end,u+1./16.),r.top()+0.6)],(1.2,C::from_white_alpha((a*155.) as u8)));
     }
+}
+
+#[test]
+fn glass_alpha_preserves_contrast(){
+    set_contrast(false);
+    set_transparency(50);
+    assert_eq!(layer(C::WHITE,0.5).a(),128);
+    set_transparency(0);
+    assert_eq!(layer(C::WHITE,0.5).a(),255);
+    set_transparency(50);
+    set_contrast(true);
+    assert_eq!(layer(C::WHITE,0.5).a(),255);
+    set_contrast(false);
 }

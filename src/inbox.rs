@@ -2938,7 +2938,7 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_t
     } else {
         look::panel()
     };
-    p.rect_filled(r, 6., bg);
+    p.rect_filled(r, 6., look::layer(bg, if checked || selected || response.hovered() {0.8} else if unread {0.36} else {0.09}));
     p.line_segment([r.left_bottom(), r.right_bottom()], (1., look::line()));
     let check = Rect::from_center_size(pos2(x + 16., y), vec2(16., 16.));
     p.rect_filled(
