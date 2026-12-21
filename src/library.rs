@@ -1,6 +1,6 @@
 use crate::look;
 // Galería, archivos, versiones y autoguardado del editor nativo.
-use crate::{api, editor::Editor};
+use crate::{api, canvas::Editor};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use eframe::egui::{self, Color32, RichText, Ui, pos2, vec2};
@@ -35,9 +35,10 @@ pub struct Library {
     open: Option<Open>,
 }
 fn complex_html(s: &str) -> bool {
-    regex::Regex::new(r"(?i)<(?:img|table|a|video|svg|iframe)\b")
-        .unwrap()
-        .is_match(s)
+    !s.starts_with(crate::canvas::MARKER)
+        && regex::Regex::new(r"(?i)<(?:img|table|a|video|svg|iframe)\b")
+            .unwrap()
+            .is_match(s)
 }
 struct Open {
     protect: bool,
@@ -166,10 +167,10 @@ impl Open {
             "El destino debe tener la extensión .{ext}."
         );
         let bytes=match ext {
-            "pdf"=>crate::pdf::export(&self.editor.text())?,
+            "pdf"=>crate::pdf::rich(&self.editor.safe_html())?,
             "docx"=>{let out=api(db,"/api/docx",Some(json!({"html":self.editor.html()})))?;
                 B64.decode(out["data"].as_str().context("Conversión DOCX fallida")?)?},
-            "html"=>format!(r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{}</title><style>body{{margin:5% auto;padding:1rem;max-width:740px;font:16px/1.5 Arial;color:#19253d;overflow-wrap:anywhere}}</style><body>{}</body></html>"#,html_escape::encode_text(&self.title),self.editor.safe_html()).into_bytes(),
+            "html"=>format!(r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{}</title><style>table{{border-collapse:collapse;width:100%}}td{{border:1px solid #bac7de;padding:8px}}tr:first-child{{background:#edf3ff}}img{{max-width:100%;height:auto}}body{{margin:5% auto;padding:1rem;max-width:740px;font:16px/1.5 Arial;color:#19253d;overflow-wrap:anywhere}}</style><body>{}</body></html>"#,html_escape::encode_text(&self.title),self.editor.safe_html()).into_bytes(),
             _=>self.editor.text().as_bytes().to_vec()
         };
         use std::io::Write;
@@ -216,8 +217,8 @@ impl Open {
                 versions = ui.button("Historial").clicked();
                 ui.menu_button("Exportar", |ui| {
                     for (ext, label) in [
-                        ("docx", "Word (.docx) · básico"),
-                        ("pdf", "PDF (.pdf) · texto"),
+                        ("docx", "Word (.docx)"),
+                        ("pdf", "PDF (.pdf)"),
                         ("html", "Página web (.html)"),
                         ("txt", "Texto plano (.txt)"),
                     ] {
@@ -368,10 +369,7 @@ impl Library {
             "docx" => {
                 let data = B64.encode(fs::read(&path)?);
                 let out = api(db, "/api/docx", Some(json!({"data":data})))?;
-                out["html"]
-                    .as_str()
-                    .context("Conversión DOCX fallida")?
-                    .to_owned()
+                Editor::new(out["html"].as_str().context("Conversión DOCX fallida")?).html()
             }
             "html" | "htm" => Editor::new(&fs::read_to_string(&path)?).safe_html(),
             "txt" => fs::read_to_string(&path)?
@@ -439,8 +437,9 @@ impl Library {
                             }
                         });
                         ui.add_space(8.);
-                        panel().show(ui, |ui| {
+                        panel().inner_margin(0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 0.;
                             let mut count = 0;
                             for item in self.list.iter().flatten() {
                                 let trash = item["trash"] == true;
@@ -459,90 +458,12 @@ impl Library {
                                 let Some(id) = item["id"].as_i64() else {
                                     continue;
                                 };
-                                if count > 0 {
-                                    ui.separator();
-                                }
                                 count += 1;
-                                ui.push_id(id, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let roomy = ui.available_width() > 660.;
-                                        let width = (ui.available_width()
-                                            - if roomy { 340. } else { 120. })
-                                        .max(85.);
-                                        ui.vertical(|ui| {
-                                            ui.set_width(width);
-                                            let label = RichText::new(title)
-                                                .strong()
-                                                .color(look::ink())
-                                                .size(16.);
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(label)
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                action = Some(Action::Read(id));
-                                            }
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(if preview.is_empty() {
-                                                        "Documento vacío"
-                                                    } else {
-                                                        preview
-                                                    })
-                                                    .small()
-                                                    .color(look::muted()),
-                                                )
-                                                .truncate(),
-                                            );
-                                        });
-                                        if roomy {
-                                            ui.label(
-                                                RichText::new(timestamp(item))
-                                                    .small()
-                                                    .color(look::muted()),
-                                            );
-                                        }
-                                        if trash {
-                                            if ui.button("Restaurar").clicked() {
-                                                action = Some(Action::Patch(
-                                                    json!({"id":id,"trash":false}),
-                                                ));
-                                            }
-                                        } else {
-                                            if ui
-                                                .selectable_label(
-                                                    star,
-                                                    if star { "Destacado" } else { "Destacar" },
-                                                )
-                                                .clicked()
-                                            {
-                                                action = Some(Action::Patch(
-                                                    json!({"id":id,"starred":!star}),
-                                                ));
-                                            }
-                                            ui.menu_button("···", |ui| {
-                                                if ui.button("Abrir").clicked() {
-                                                    action = Some(Action::Read(id));
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Duplicar").clicked() {
-                                                    action = Some(Action::Duplicate(id));
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Mover a la papelera").clicked() {
-                                                    action = Some(Action::Patch(
-                                                        json!({"id":id,"trash":true}),
-                                                    ));
-                                                    ui.close_menu();
-                                                }
-                                            });
-                                        }
-                                    });
-                                });
+                                if let Some(selected) =
+                                    ui.push_id(id, |ui| document_row(ui, item, id)).inner
+                                {
+                                    action = Some(selected);
+                                }
                             }
                             if count == 0 {
                                 ui.add_space(16.);
@@ -618,12 +539,116 @@ impl Library {
         }
     }
 }
+fn document_row(ui: &mut Ui, item: &Value, id: i64) -> Option<Action> {
+    let (r, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 64.), egui::Sense::click());
+    if !ui.is_rect_visible(r) {
+        return None;
+    }
+    let p = ui.painter_at(r);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        p.rect_filled(r, 9., look::hover());
+    }
+    p.line_segment(
+        [
+            r.left_bottom() + vec2(12., -0.5),
+            r.right_bottom() - vec2(12., 0.5),
+        ],
+        (1., look::line()),
+    );
+    // Register the whole row first. The controls laid over it take priority.
+    let mut action = response.clicked().then_some(Action::Read(id));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r.shrink2(vec2(12., 0.)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing.y = 4.;
+    let roomy = ui.available_width() > 610.;
+    let width = (ui.available_width() - if roomy { 315. } else { 154. }).max(40.);
+    let preview = field(item, "preview");
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.add_space(10.);
+        ui.add(
+            egui::Label::new(
+                RichText::new(field(item, "title"))
+                    .strong()
+                    .color(look::ink())
+                    .size(16.),
+            )
+            .truncate()
+            .selectable(false),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(if preview.is_empty() {
+                    "Documento vacío"
+                } else {
+                    preview
+                })
+                .size(13.)
+                .color(look::muted()),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    });
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if item["trash"] == true {
+            if ui.button("Restaurar").clicked() {
+                action = Some(Action::Patch(json!({"id":id,"trash":false})));
+            }
+        } else {
+            ui.menu_button("···", |ui| {
+                if ui.button("Abrir").clicked() {
+                    action = Some(Action::Read(id));
+                    ui.close_menu();
+                }
+                if ui.button("Duplicar").clicked() {
+                    action = Some(Action::Duplicate(id));
+                    ui.close_menu();
+                }
+                if ui.button("Mover a la papelera").clicked() {
+                    action = Some(Action::Patch(json!({"id":id,"trash":true})));
+                    ui.close_menu();
+                }
+            });
+            let star = item["starred"] == true;
+            if ui
+                .selectable_label(star, if star { "Destacado" } else { "Destacar" })
+                .clicked()
+            {
+                action = Some(Action::Patch(json!({"id":id,"starred":!star})));
+            }
+        }
+        if roomy {
+            ui.add_space(12.);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(timestamp(item))
+                        .size(13.)
+                        .color(look::muted()),
+                )
+                .selectable(false),
+            );
+        }
+    });
+    action
+}
+
 fn card(ui: &mut Ui, i: usize, w: f32) -> bool {
-    let (r, response) = ui.allocate_exact_size(vec2(w, 126.), egui::Sense::click());
+    let (r, response) = ui.allocate_exact_size(vec2(w, 130.), egui::Sense::click());
     let hover = ui
         .ctx()
         .animate_bool_with_time(response.id, response.hovered(), 0.16);
-    let r = r.translate(vec2(0., -hover * 4.));
+    // Keep the entire animated card inside its hit area.
+    let r = egui::Rect::from_min_max(
+        r.min + vec2(0., 4. * (1. - hover)),
+        r.max - vec2(0., 4. * hover),
+    );
     let p = ui.painter();
     let accent = [
         BLUE,
@@ -750,4 +775,57 @@ fn preserva_original_complejo() -> Result<()> {
             .contains("Modificado")
     );
     Ok(())
+}
+
+#[test]
+fn document_row_hit_targets() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let frame = |events: Vec<Event>| {
+        let mut selected = None;
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(800.);
+                    rect = egui::Rect::from_min_size(
+                        ui.next_widget_position(),
+                        vec2(ui.available_width(), 64.),
+                    );
+                    selected = document_row(ui, &json!({"title":"Notas","preview":"Una nota"}), 23);
+                });
+            },
+        );
+        (rect, selected)
+    };
+    let (r, _) = frame(vec![]);
+    let click = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]).1
+    };
+    for pos in [
+        r.left_top() + vec2(2., 2.),
+        r.left_top() + vec2(30., 40.),
+        r.center(),
+        r.right_bottom() - vec2(2., 2.),
+    ] {
+        assert!(
+            matches!(click(pos), Some(Action::Read(23))),
+            "click at {pos:?}"
+        );
+    }
+    assert!(matches!(
+        click(r.right_center() - vec2(78., 0.)),
+        Some(Action::Patch(_))
+    ));
 }

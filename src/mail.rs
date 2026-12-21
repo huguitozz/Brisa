@@ -152,6 +152,10 @@ pub fn init(db: &Connection) -> Result<()> {
     CREATE INDEX IF NOT EXISTS owner_date ON messages(owner,date DESC);
     CREATE TABLE IF NOT EXISTS attachments(
         id INTEGER PRIMARY KEY AUTOINCREMENT, mid INTEGER, name TEXT, data BLOB);
+    CREATE TABLE IF NOT EXISTS mail_mime(mid INTEGER PRIMARY KEY, html TEXT, source TEXT, uid INTEGER, UNIQUE(source,uid));
+    CREATE TRIGGER IF NOT EXISTS tidy_mime AFTER DELETE ON messages BEGIN
+        DELETE FROM mail_mime WHERE mid=old.id;
+    END;
     CREATE INDEX IF NOT EXISTS attachment_mid ON attachments(mid);
     CREATE TRIGGER IF NOT EXISTS tidy AFTER DELETE ON messages BEGIN
         DELETE FROM attachments WHERE mid=old.id;
@@ -277,12 +281,76 @@ fn attachment(db: &Connection, me: &str, id: i64) -> Result<File> {
     db.query_row("SELECT a.name,a.data FROM attachments a JOIN messages m ON m.id=a.mid WHERE m.owner=? AND a.id=?",params![me,id],|row|Ok((row.get(0)?,row.get(1)?))).context("No se encuentra el adjunto.")
 }
 
+const MAX_HTML: usize = 5 * 1024 * 1024;
+#[derive(Default)]
+struct Inline {
+    data: HashMap<String, String>,
+    bytes: usize,
+}
+impl Inline {
+    fn add(&mut self, part: &ParsedMail<'_>) {
+        let kind = part.ctype.mimetype.as_str();
+        if self.data.len() >= 32
+            || self.bytes >= MAX_HTML
+            || !matches!(kind, "image/png" | "image/jpeg")
+        {
+            return;
+        }
+        let Some(id) = part.headers.get_first_value("Content-ID") else {
+            return;
+        };
+        let id = id.trim().trim_matches(['<', '>']);
+        if id.is_empty() || id.len() > 512 {
+            return;
+        }
+        let Ok(raw) = part.get_body_raw() else { return };
+        if raw.len() > 2 * 1024 * 1024
+            || !(match kind {
+                "image/png" => raw.starts_with(b"\x89PNG\r\n\x1a\n"),
+                _ => raw.starts_with(b"\xff\xd8\xff"),
+            })
+        {
+            return;
+        }
+        let url = format!("data:{kind};base64,{}", STANDARD.encode(raw));
+        if self.bytes + url.len() <= MAX_HTML {
+            self.bytes += url.len();
+            self.data.insert(id.to_owned(), url);
+        }
+    }
+    fn resolve(self, html: String) -> String {
+        if self.data.is_empty() {
+            return html;
+        }
+        let re = Regex::new(r#"(?i)\bsrc\s*=\s*["']?cid:([^"'\s<>]+)"#).unwrap();
+        let mut out = String::new();
+        let mut left = 0;
+        let mut size = html.len();
+        for c in re.captures_iter(&html).take(1000) {
+            let id = c.get(1).unwrap();
+            let Some(url) = self.data.get(id.as_str()) else {
+                continue;
+            };
+            if size + url.len() > MAX_HTML {
+                continue;
+            }
+            out.push_str(&html[left..id.start() - 4]);
+            out.push_str(url);
+            left = id.end();
+            size += url.len();
+        }
+        out.push_str(&html[left..]);
+        out
+    }
+}
 fn collect_parts(
     msg: &ParsedMail<'_>,
     files: &mut Vec<File>,
     plain: &mut Option<String>,
     html: &mut Option<String>,
+    inline: &mut Inline,
 ) -> Result<()> {
+    inline.add(msg);
     let disp = msg.get_content_disposition();
     let name = disp
         .params
@@ -295,7 +363,7 @@ fn collect_parts(
         ));
     } else if !msg.subparts.is_empty() {
         for sub in &msg.subparts {
-            collect_parts(sub, files, plain, html)?;
+            collect_parts(sub, files, plain, html, inline)?;
         }
     } else {
         match msg.ctype.mimetype.as_str() {
@@ -314,7 +382,7 @@ fn to_text(s: &str) -> Result<String> {
 }
 
 pub fn import_one(db: &Connection, me: &str, raw: &[u8]) -> Result<()> {
-    import_message(db, me, raw, false, "Importado")
+    import_message(db, me, raw, false, "Importado", None)
 }
 pub fn import_message(
     db: &Connection,
@@ -322,7 +390,83 @@ pub fn import_message(
     raw: &[u8],
     unread: bool,
     label: &str,
+    origin: Option<(&str, u32)>,
 ) -> Result<()> {
+    let msg = decode_message(me, raw)?;
+    let mid = Mail {
+        sender: &msg.key.sender,
+        to: &msg.key.to,
+        subject: &msg.key.subject,
+        body: &msg.body,
+        files: &msg.files,
+    }
+    .save(db, me, "inbox", msg.key.date, false, unread, label)?;
+    save_mime(db, mid, msg.html, origin)
+}
+
+pub fn save_mime(
+    db: &Connection,
+    mid: i64,
+    html: Option<String>,
+    origin: Option<(&str, u32)>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO mail_mime(mid,html,source,uid) VALUES(?,?,?,?)",
+        params![mid, html, origin.map(|o| o.0), origin.map(|o| o.1)],
+    )?;
+    Ok(())
+}
+
+pub fn read_mime(db: &Connection, me: &str, mid: i64) -> Result<Option<Option<String>>> {
+    use rusqlite::OptionalExtension;
+    Ok(db.query_row("SELECT html FROM mail_mime JOIN messages ON messages.id=mail_mime.mid WHERE mid=? AND owner=?",params![mid,me],|r|r.get(0)).optional()?)
+}
+
+#[derive(PartialEq)]
+pub struct MessageKey {
+    sender: String,
+    to: String,
+    subject: String,
+    pub date: DateTime<Utc>,
+}
+impl MessageKey {
+    pub fn from_headers(headers: &[mailparse::MailHeader<'_>], me: &str) -> Self {
+        let get = |key: &str| headers.get_first_value(key);
+        Self {
+            sender: get("From").unwrap_or_else(|| "Desconocido".into()),
+            to: get("To").unwrap_or_else(|| me.to_owned()),
+            subject: get("Subject").unwrap_or_default(),
+            date: get("Date")
+                .and_then(|d| mailparse::dateparse(&d).ok())
+                .and_then(|t| DateTime::from_timestamp(t, 0))
+                .unwrap_or_else(Utc::now),
+        }
+    }
+    pub fn legacy(db: &Connection, me: &str, mid: i64) -> Result<(Self, String)> {
+        let (sender,to,subject,date,body):(String,String,String,String,String)=db.query_row(r#"SELECT sender,"to",subject,date,body FROM messages WHERE owner=? AND id=? AND folder NOT IN ('sent','draft') AND NOT EXISTS(SELECT 1 FROM mail_mime WHERE mid=messages.id)"#,params![me,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        let n:i64=db.query_row(r#"SELECT count(*) FROM messages WHERE owner=? AND sender=? AND "to"=? AND subject=? AND date=?"#,params![me,sender,to,subject,date],|r|r.get(0))?;
+        ensure!(
+            n == 1 && sender != "Desconocido",
+            "No se puede identificar el mensaje de forma única."
+        );
+        Ok((
+            Self {
+                sender,
+                to,
+                subject,
+                date: date.parse()?,
+            },
+            body,
+        ))
+    }
+}
+pub struct Decoded {
+    pub key: MessageKey,
+    pub body: String,
+    pub html: Option<String>,
+    files: Vec<File>,
+}
+pub fn decode_message(me: &str, raw: &[u8]) -> Result<Decoded> {
     // Limita la recursión antes del análisis de estructuras MIME no fiables.
     let multipart = raw
         .split(|b| *b == b'\n')
@@ -353,26 +497,22 @@ pub fn import_message(
             .any(|k| header(k).is_some()),
         "No se reconoce la cabecera del correo."
     );
-    let date = header("Date")
-        .and_then(|d| mailparse::dateparse(&d).ok())
-        .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
-        .unwrap_or_else(Utc::now);
+    let mut inline = Inline::default();
     let (mut files, mut plain, mut html) = (vec![], None, None);
-    collect_parts(&msg, &mut files, &mut plain, &mut html)?;
-    let body = match (plain, html) {
+    collect_parts(&msg, &mut files, &mut plain, &mut html, &mut inline)?;
+    let body = match (plain, html.as_deref()) {
         (Some(p), _) => p,
-        (_, Some(h)) => to_text(&h)?,
+        (_, Some(h)) => to_text(h)?,
         _ => String::new(),
     };
-    Mail {
-        sender: header("From").as_deref().unwrap_or("Desconocido"),
-        to: header("To").as_deref().unwrap_or(me),
-        subject: &header("Subject").unwrap_or_default(),
-        body: body.trim(),
-        files: &files,
-    }
-    .save(db, me, "inbox", date, false, unread, label)?;
-    Ok(())
+    Ok(Decoded {
+        key: MessageKey::from_headers(&msg.headers, me),
+        files,
+        body: body.trim().to_owned(),
+        html: html
+            .filter(|h| !h.trim().is_empty() && h.len() <= MAX_HTML)
+            .map(|h| inline.resolve(h)),
+    })
 }
 
 fn import_file(db: &Connection, me: &str, obj: &Value) -> Result<Value> {
@@ -654,4 +794,23 @@ mod tests {
         assert!(import_one(&db, "alex@local", b"incorrecto").is_err());
         Ok(())
     }
+}
+
+#[test]
+fn mime_roundtrip() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    let raw=b"From: a@example.org\r\nContent-Type: multipart/related; boundary=BOUND\r\n\r\n--BOUND\r\nContent-Type: text/plain\r\n\r\nTexto\r\n--BOUND\r\nContent-Type: text/html\r\n\r\n<b>HTML</b><img src=\"cid:logo\">\r\n--BOUND\r\nContent-ID: <logo>\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--BOUND--\r\n";
+    import_one(&db, "me", raw)?;
+    assert_eq!(list(&db, "me")?["messages"][0]["body"], "Texto");
+    let html = read_mime(&db, "me", 1)?.unwrap().unwrap();
+    assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""));
+    assert_eq!(read_mime(&db, "other", 1)?, None);
+    db.execute("DELETE FROM messages", [])?;
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM mail_mime", [], |r| r
+            .get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
 }

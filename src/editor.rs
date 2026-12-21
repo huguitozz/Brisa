@@ -17,10 +17,52 @@ const I: u8 = 2;
 const U: u8 = 4;
 const S: u8 = 8;
 const MARK: u8 = 16;
+const SUB: u8 = 32;
+const SUP: u8 = 64;
+const STYLES: [(&str, u8); 7] = [
+    ("Normal", 17),
+    ("Encabezado 1", 32),
+    ("Encabezado 2", 26),
+    ("Encabezado 3", 22),
+    ("Encabezado 4", 20),
+    ("Encabezado 5", 18),
+    ("Encabezado 6", 17),
+];
+const FACES: [&str; 3] = ["Liberation Sans", "Liberation Serif", "Liberation Mono"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Alignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+impl Alignment {
+    fn css(self) -> &'static str {
+        match self {
+            Self::Left => "",
+            Self::Center => r#" style="text-align:center""#,
+            Self::Right => r#" style="text-align:right""#,
+            Self::Justify => r#" style="text-align:justify""#,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Izquierda",
+            Self::Center => "Centrado",
+            Self::Right => "Derecha",
+            Self::Justify => "Justificar",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Style {
     flags: u8,
+    face: u8,
+    heading: u8,
+    spacing: u8,
     size: u8,
     color: Color32,
 }
@@ -28,6 +70,9 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             flags: 0,
+            face: 0,
+            heading: 0,
+            spacing: 145,
             size: 17,
             color: INK,
         }
@@ -37,6 +82,24 @@ impl Style {
     fn has(self, flag: u8) -> bool {
         self.flags & flag != 0
     }
+    fn family(self, registered: bool) -> egui::FontFamily {
+        use egui::FontFamily::*;
+        if !registered {
+            return if self.face == 2 {
+                Monospace
+            } else {
+                Proportional
+            };
+        }
+        match (self.face, self.has(B)) {
+            (1, false) => Name("Serif".into()),
+            (1, true) => Name("Serif Bold".into()),
+            (2, false) => Name("Mono".into()),
+            (2, true) => Name("Mono Bold".into()),
+            (_, true) => Name("Bold".into()),
+            _ => Proportional,
+        }
+    }
     fn css(&mut self, key: &str, v: &str) {
         match key {
             "color" if v.len() == 7 && v.starts_with('#') => {
@@ -44,6 +107,29 @@ impl Style {
                     self.color = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
                 }
             }
+            "font-family" | "face" => {
+                self.face = if v.contains("mono") || v.contains("courier") {
+                    2
+                } else if (v.contains("serif") && !v.contains("sans"))
+                    || v.contains("times")
+                    || v.contains("georgia")
+                {
+                    1
+                } else {
+                    0
+                };
+            }
+            "line-height" => {
+                let ratio = if let Some(value) = v.strip_suffix('%') {
+                    value.parse::<f32>().ok()
+                } else {
+                    v.parse::<f32>().ok().map(|n| 100. * n)
+                };
+                if let Some(n) = ratio.filter(|n| n.is_finite()) {
+                    self.spacing = n.round().clamp(100., 250.) as u8;
+                }
+            }
+            "font-weight" if matches!(v, "normal" | "400") => self.flags &= !B,
             "font-size" => {
                 for (unit, factor) in [("pt", 4. / 3.), ("px", 1.)] {
                     if let Some(size) = v
@@ -64,13 +150,34 @@ impl Style {
     }
     fn wrap(self, s: &str) -> String {
         let mut t = html_escape::encode_text(s).into_owned();
-        for (f, tag) in [(B, "strong"), (I, "em"), (U, "u"), (S, "s"), (MARK, "mark")] {
+        for (f, tag) in [
+            (B, "strong"),
+            (I, "em"),
+            (U, "u"),
+            (S, "s"),
+            (MARK, "mark"),
+            (SUB, "sub"),
+            (SUP, "sup"),
+        ] {
             if self.has(f) {
                 t = format!("<{tag}>{t}</{tag}>")
             }
         }
         let mut attr = String::new();
-        if self.size != 17 {
+        if self.face != 0 {
+            attr.push_str(if self.face == 1 {
+                "font-family:Liberation Serif,serif;"
+            } else {
+                "font-family:Liberation Mono,monospace;"
+            });
+        }
+        if self.spacing != 145 {
+            attr.push_str(&format!("line-height:{:.2};", self.spacing as f32 / 100.));
+        }
+        if self.heading != 0 && !self.has(B) {
+            attr.push_str("font-weight:normal;");
+        }
+        if self.size != 17 || self.heading != 0 {
             attr.push_str(&format!("font-size:{}px;", self.size))
         }
         if self.color != INK {
@@ -96,6 +203,7 @@ struct Page {
     sel: Range<usize>,
     typing: Style,
     modified: bool,
+    align: Alignment,
 }
 impl Page {
     fn push(&mut self, s: &str, style: Style) {
@@ -209,8 +317,12 @@ impl Page {
                 "u" => style.flags |= U,
                 "del" | "s" | "strike" => style.flags |= S,
                 "mark" => style.flags |= MARK,
+                "sub" => style.flags = (style.flags & !SUP) | SUB,
+                "sup" => style.flags = (style.flags & !SUB) | SUP,
+                "code" | "pre" => style.face = 2,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    style.size = [32, 26, 22, 20, 18, 17][(tag.as_bytes()[1] - b'1') as usize];
+                    style.heading = tag.as_bytes()[1] - b'0';
+                    style.size = STYLES[style.heading as usize].1;
                     style.flags |= B
                 }
                 "ol" => lists.push(Some(0)),
@@ -232,7 +344,16 @@ impl Page {
                 if &a[1] == "style" {
                     for pair in v.split(';') {
                         if let Some((key, val)) = pair.split_once(':') {
-                            style.css(key.trim(), val.trim())
+                            if key.trim() == "text-align" {
+                                page.align = match val.trim() {
+                                    "center" => Alignment::Center,
+                                    "right" => Alignment::Right,
+                                    "justify" => Alignment::Justify,
+                                    _ => Alignment::Left,
+                                };
+                            } else {
+                                style.css(key.trim(), val.trim())
+                            }
                         }
                     }
                 } else {
@@ -253,32 +374,49 @@ impl Page {
             };
         self.typing = self.styles.get(pos).copied().unwrap_or_default();
     }
+    fn paragraphs(&self) -> Range<usize> {
+        let chars: Vec<_> = self.text.chars().collect();
+        let start = chars[..self.sel.start]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1);
+        let mut end = self.sel.end;
+        if !self.sel.is_empty() && chars[end - 1] == '\n' {
+            end -= 1;
+        }
+        end += chars[end..]
+            .iter()
+            .position(|&c| c == '\n')
+            .unwrap_or(chars.len() - end);
+        start..end
+    }
     fn export(&self) -> String {
-        let mut html = String::from("<p>");
-        let mut buf = String::new();
-        let mut old = Style::default();
-        for (ch, &style) in self.text.chars().zip(&self.styles) {
-            if (ch == '\n' || style != old) && !buf.is_empty() {
-                html.push_str(&old.wrap(&buf));
-                buf.clear()
+        let mut html = String::new();
+        let mut pos = 0;
+        for paragraph in self.text.split('\n') {
+            let heading = self.styles.get(pos).map_or(0, |s| s.heading);
+            let tag = ["p", "h1", "h2", "h3", "h4", "h5", "h6"][heading as usize];
+            html.push_str(&format!("<{tag}{}>", self.align.css()));
+            if paragraph.is_empty() {
+                html.push_str("<br>");
             }
-            old = style;
-            if ch == '\n' {
-                if html.ends_with("<p>") {
-                    html.push_str("<br>")
+            let mut start = 0;
+            let mut prev = self.styles.get(pos).copied().unwrap_or_default();
+            for (i, _) in paragraph.char_indices() {
+                let current = self.styles[pos];
+                if current != prev {
+                    html.push_str(&prev.wrap(&paragraph[start..i]));
+                    start = i;
+                    prev = current;
                 }
-                html.push_str("</p><p>")
-            } else {
-                buf.push(ch)
+                pos += 1;
             }
+            if start < paragraph.len() {
+                html.push_str(&prev.wrap(&paragraph[start..]));
+            }
+            html.push_str(&format!("</{tag}>"));
+            pos += 1;
         }
-        if !buf.is_empty() {
-            html.push_str(&old.wrap(&buf))
-        }
-        if html.ends_with("<p>") {
-            html.push_str("<br>")
-        }
-        html.push_str("</p>");
         html
     }
     fn list(&mut self, numbered: bool) {
@@ -368,18 +506,41 @@ impl TextBuffer for Buffer<'_> {
     }
 }
 
-fn layout(text: &str, styles: &[Style], width: f32, bold: bool) -> LayoutJob {
+// TextEdit alinea el rectángulo completo. Al alinear también cada línea dentro
+// del rectángulo hay que desplazar tanto el texto como sus posiciones de cursor.
+fn align_lines(galley: &mut std::sync::Arc<egui::Galley>, align: Alignment) {
+    if galley.rows.len() < 2 {
+        return;
+    }
+    let factor = match align {
+        Alignment::Center => 0.5,
+        Alignment::Right => 1.,
+        _ => return,
+    };
+    let g = std::sync::Arc::make_mut(galley);
+    g.mesh_bounds = egui::Rect::NOTHING;
+    for row in &mut g.rows {
+        let delta = egui::vec2((g.rect.width() - row.rect.width()) * factor, 0.);
+        row.rect = row.rect.translate(delta);
+        for glyph in &mut row.glyphs {
+            glyph.pos += delta;
+        }
+        row.visuals.mesh.translate(delta);
+        row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
+        g.mesh_bounds = g.mesh_bounds.union(row.visuals.mesh_bounds);
+    }
+}
+
+fn layout(text: &str, styles: &[Style], width: f32, bold: bool, align: Alignment) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = width;
+    job.justify = align == Alignment::Justify;
     let mut start = 0;
     let mut prev = styles.first().copied().unwrap_or_default();
     let mut append = |s: &str, p: Style| {
         let size = p.size as f32;
-        let family = if bold && p.has(B) {
-            egui::FontFamily::Name("Bold".into())
-        } else {
-            egui::FontFamily::Proportional
-        };
+        let family = p.family(bold);
+        let scale = if p.has(SUB | SUP) { 0.75 } else { 1. };
         let display = if p.has(MARK) {
             INK
         } else {
@@ -390,9 +551,16 @@ fn layout(text: &str, styles: &[Style], width: f32, bold: bool) -> LayoutJob {
             s,
             0.,
             egui::TextFormat {
-                font_id: egui::FontId::new(size, family),
+                font_id: egui::FontId::new(size * scale, family),
+                valign: if p.has(SUP) {
+                    egui::Align::Min
+                } else if p.has(SUB) {
+                    egui::Align::Max
+                } else {
+                    egui::Align::Center
+                },
                 color: display,
-                line_height: Some(size * 1.45),
+                line_height: Some(size * p.spacing as f32 / 100.),
                 italics: p.has(I),
                 underline: if p.has(U) { line } else { egui::Stroke::NONE },
                 strikethrough: if p.has(S) { line } else { egui::Stroke::NONE },
@@ -422,6 +590,10 @@ enum Action {
     Redo,
     Toggle(u8),
     Size(u8),
+    Face(u8),
+    Heading(u8),
+    Spacing(u8),
+    Align(Alignment),
     List(bool),
     Color(Color32),
     Reset,
@@ -437,7 +609,7 @@ pub struct Editor {
 impl Editor {
     pub fn new(html: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let warning = Regex::new("(?i)<(img|table|svg|video|a |iframe)|text-align:")
+        let warning = Regex::new("(?i)<(img|table|svg|video|a |iframe)")
             .unwrap()
             .is_match(html);
         Self {
@@ -461,6 +633,27 @@ impl Editor {
         } else {
             self.original.clone()
         }
+    }
+    /// Divide el texto al final de la selección sin perder marcas de formato.
+    pub fn split(&mut self) -> Option<Self> {
+        let at = self.page.sel.end;
+        if at >= self.page.styles.len() {
+            return None;
+        }
+        let byte = self.page.text.char_indices().nth(at)?.0;
+        let mut tail = Self::new("");
+        tail.page.styles = self.page.styles.split_off(at);
+        tail.page.text = self.page.text.split_off(byte);
+        tail.page.align = self.page.align;
+        tail.page.modified = true;
+        tail.page.refresh();
+        self.page.modified = true;
+        self.undo.clear();
+        self.redo.clear();
+        Some(tail)
+    }
+    pub fn focused(&self, ui: &egui::Ui) -> bool {
+        ui.memory(|m| m.has_focus(self.id))
     }
     fn remember(&mut self, old: Page) {
         self.undo.push(old);
@@ -502,25 +695,46 @@ impl Editor {
             }
             _ => (),
         }
-        let old = if !p.sel.is_empty() || matches!(action, List(_)) {
+        let range = if matches!(action, Heading(_) | Spacing(_)) {
+            p.paragraphs()
+        } else {
+            p.sel.clone()
+        };
+        let old = if !range.is_empty() || matches!(action, List(_) | Align(_)) {
             Some(p.clone())
         } else {
             None
         };
         if let List(numbered) = action {
             p.list(numbered)
+        } else if let Align(a) = action {
+            p.align = a;
         } else {
             let flag_on = match action {
                 Toggle(f) => !p.typing.has(f),
                 _ => false,
             };
-            for style in std::iter::once(&mut p.typing).chain(&mut p.styles[p.sel.clone()]) {
+            for style in std::iter::once(&mut p.typing).chain(&mut p.styles[range]) {
                 match action {
                     Toggle(f) => {
                         if flag_on {
+                            if f == SUP || f == SUB {
+                                style.flags &= !(SUP | SUB);
+                            }
                             style.flags |= f
                         } else {
                             style.flags &= !f
+                        }
+                    }
+                    Face(n) => style.face = n,
+                    Spacing(n) => style.spacing = n,
+                    Heading(n) => {
+                        style.heading = n;
+                        style.size = STYLES[n as usize].1;
+                        if n > 0 {
+                            style.flags |= B;
+                        } else {
+                            style.flags &= !B;
                         }
                     }
                     Size(n) => style.size = n,
@@ -586,34 +800,78 @@ impl Editor {
                         }
                     }
                     ui.separator();
-                    egui::ComboBox::from_id_salt(self.id.with("size"))
-                        .width(102.)
-                        .selected_text(match active.size {
-                            32 => "Título".into(),
-                            26 => "Subtítulo".into(),
-                            22 => "Encabezado".into(),
-                            17 => "Normal".into(),
-                            n => format!("{n} px"),
-                        })
+                    egui::ComboBox::from_id_salt(self.id.with("heading"))
+                        .width(132.)
+                        .selected_text(STYLES[active.heading as usize].0)
                         .show_ui(ui, |ui| {
-                            for (size, name) in [
-                                (32, "Título"),
-                                (26, "Subtítulo"),
-                                (22, "Encabezado"),
-                                (17, "Normal"),
-                                (14, "Pequeño"),
-                                (12, "Nota"),
-                            ] {
-                                if ui.selectable_label(active.size == size, name).clicked() {
-                                    act = Some(Size(size))
+                            for (i, (name, size)) in STYLES.iter().enumerate() {
+                                let label = RichText::new(*name).size((*size as f32).min(24.));
+                                if ui
+                                    .selectable_label(
+                                        active.heading == i as u8,
+                                        if i == 0 { label } else { label.strong() },
+                                    )
+                                    .clicked()
+                                {
+                                    act = Some(Heading(i as u8))
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text("Estilo de párrafo");
+                    egui::ComboBox::from_id_salt(self.id.with("face"))
+                        .width(147.)
+                        .selected_text(FACES[active.face as usize])
+                        .show_ui(ui, |ui| {
+                            let registered = ui.fonts(|f| {
+                                f.families()
+                                    .contains(&egui::FontFamily::Name("Serif".into()))
+                            });
+                            for (i, name) in FACES.iter().enumerate() {
+                                let family = Style {
+                                    face: i as u8,
+                                    ..Default::default()
+                                }
+                                .family(registered);
+                                if ui
+                                    .selectable_label(
+                                        active.face == i as u8,
+                                        RichText::new(*name).family(family).size(16.),
+                                    )
+                                    .clicked()
+                                {
+                                    act = Some(Face(i as u8));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Tipo de letra");
+                    egui::ComboBox::from_id_salt(self.id.with("size"))
+                        .width(65.)
+                        .selected_text(format!("{} px", active.size))
+                        .show_ui(ui, |ui| {
+                            for n in [
+                                9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 26, 28, 30,
+                                32, 36, 40, 44, 48, 54, 60, 64, 72,
+                            ] {
+                                if ui
+                                    .selectable_label(active.size == n, format!("{n} px"))
+                                    .clicked()
+                                {
+                                    act = Some(Size(n))
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Tamaño del texto");
+                    ui.separator();
                     for (f, label, tip) in [
                         (B, RichText::new("N").strong(), "Negrita · Ctrl+B"),
                         (I, RichText::new("K").italics(), "Cursiva · Ctrl+I"),
                         (U, RichText::new("S").underline(), "Subrayado · Ctrl+U"),
                         (S, RichText::new("T").strikethrough(), "Tachado"),
+                        (SUP, RichText::new("x²"), "Superíndice"),
+                        (SUB, RichText::new("x₂"), "Subíndice"),
                         (
                             MARK,
                             RichText::new("ab")
@@ -642,6 +900,11 @@ impl Editor {
                                 ("Verde", Color32::from_rgb(10, 120, 87)),
                                 ("Rojo", Color32::from_rgb(191, 49, 65)),
                                 ("Violeta", Color32::from_rgb(133, 61, 190)),
+                                ("Naranja", Color32::from_rgb(200, 80, 14)),
+                                ("Turquesa", Color32::from_rgb(0, 115, 140)),
+                                ("Rosa", Color32::from_rgb(185, 33, 99)),
+                                ("Gris", Color32::from_rgb(97, 105, 121)),
+                                ("Negro", Color32::BLACK),
                             ] {
                                 if ui
                                     .selectable_label(
@@ -658,6 +921,42 @@ impl Editor {
                     )
                     .response
                     .on_hover_text("Color del texto");
+                    ui.separator();
+                    egui::ComboBox::from_id_salt(self.id.with("align"))
+                        .width(106.)
+                        .selected_text(self.page.align.label())
+                        .show_ui(ui, |ui| {
+                            for a in [
+                                Alignment::Left,
+                                Alignment::Center,
+                                Alignment::Right,
+                                Alignment::Justify,
+                            ] {
+                                if ui
+                                    .selectable_label(self.page.align == a, a.label())
+                                    .clicked()
+                                {
+                                    act = Some(Align(a));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Alineación del bloque de texto");
+                    egui::ComboBox::from_id_salt(self.id.with("line"))
+                        .width(74.)
+                        .selected_text(format!("{} %", active.spacing))
+                        .show_ui(ui, |ui| {
+                            for n in [100, 115, 125, 145, 150, 175, 200, 250] {
+                                if ui
+                                    .selectable_label(active.spacing == n, format!("{n} %"))
+                                    .clicked()
+                                {
+                                    act = Some(Spacing(n));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Interlineado del párrafo");
                     ui.separator();
                     for (action, label, tip) in [
                         (List(false), "•  Lista", "Viñetas"),
@@ -676,7 +975,7 @@ impl Editor {
             });
         act
     }
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         if let Some(action) = self.toolbar(ui) {
             changed = self.apply(action);
@@ -691,75 +990,65 @@ impl Editor {
         if self.warning {
             ui.small("Al editar se conservarán el texto y sus estilos básicos. Se perderán imágenes, enlaces y diseños avanzados.");
         }
-        ui.add_space(10.);
+        changed
+    }
+    pub fn body(&mut self, ui: &mut egui::Ui, rows: usize) -> bool {
+        let mut changed = false;
         let has_bold = ui.fonts(|f| {
             f.families()
                 .contains(&egui::FontFamily::Name("Bold".into()))
         });
-        egui::ScrollArea::vertical()
-            .id_salt(self.id.with("scroll"))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let width = (ui.available_width() - 12.).clamp(110., 820.);
-                let margin = (width * 0.095).clamp(10., 74.) as i8;
-                ui.vertical_centered(|ui| {
-                    egui::Frame::new()
-                        .fill(look::panel())
-                        .stroke(egui::Stroke::new(1., look::line()))
-                        .corner_radius(4)
-                        .inner_margin(margin)
-                        .show(ui, |ui| {
-                            ui.set_width(width - 2. * margin as f32);
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                let p = &mut self.page;
-                                let marks = RefCell::new(std::mem::take(&mut p.styles));
-                                let mut buf = Buffer {
-                                    value: &mut p.text,
-                                    marks: &marks,
-                                    typing: p.typing,
-                                    before: None,
-                                };
-                                let mut layouter = |ui: &egui::Ui, s: &str, w: f32| {
-                                    ui.fonts(|f| {
-                                        f.layout_job(layout(s, &marks.borrow(), w, has_bold))
-                                    })
-                                };
-                                let output = TextEdit::multiline(&mut buf)
-                                    .id(self.id)
-                                    .cursor_at_end(false)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(42)
-                                    .font(egui::FontId::proportional(17.))
-                                    .frame(false)
-                                    .margin(0)
-                                    .layouter(&mut layouter)
-                                    .show(ui);
-                                let old = buf.before.map(|(text, styles)| Page {
-                                    text,
-                                    styles,
-                                    sel: p.sel.clone(),
-                                    typing: p.typing,
-                                    modified: p.modified,
-                                });
-                                p.styles = marks.into_inner();
-                                if let Some(cursor) = output.cursor_range {
-                                    let r = cursor.as_sorted_char_range();
-                                    let n = p.styles.len();
-                                    let sel = r.start.min(n)..r.end.min(n);
-                                    if sel != p.sel {
-                                        p.sel = sel;
-                                        p.refresh()
-                                    }
-                                }
-                                if let Some(old) = old {
-                                    self.remember(old);
-                                    changed = true
-                                }
-                            });
-                        });
-                });
-                ui.add_space(20.);
-            });
+        let p = &mut self.page;
+        let marks = RefCell::new(std::mem::take(&mut p.styles));
+        let mut buf = Buffer {
+            value: &mut p.text,
+            marks: &marks,
+            typing: p.typing,
+            before: None,
+        };
+        let mut layouter = |ui: &egui::Ui, s: &str, w: f32| {
+            let mut galley =
+                ui.fonts(|f| f.layout_job(layout(s, &marks.borrow(), w, has_bold, p.align)));
+            align_lines(&mut galley, p.align);
+            galley
+        };
+        let output = TextEdit::multiline(&mut buf)
+            .id(self.id)
+            .cursor_at_end(false)
+            .desired_width(f32::INFINITY)
+            .horizontal_align(match p.align {
+                Alignment::Center => egui::Align::Center,
+                Alignment::Right => egui::Align::Max,
+                _ => egui::Align::Min,
+            })
+            .desired_rows(rows)
+            .font(egui::FontId::proportional(17.))
+            .frame(false)
+            .margin(0)
+            .layouter(&mut layouter)
+            .show(ui);
+        let old = buf.before.map(|(text, styles)| Page {
+            text,
+            styles,
+            sel: p.sel.clone(),
+            typing: p.typing,
+            modified: p.modified,
+            align: p.align,
+        });
+        p.styles = marks.into_inner();
+        if let Some(cursor) = output.cursor_range {
+            let r = cursor.as_sorted_char_range();
+            let n = p.styles.len();
+            let sel = r.start.min(n)..r.end.min(n);
+            if sel != p.sel {
+                p.sel = sel;
+                p.refresh()
+            }
+        }
+        if let Some(old) = old {
+            self.remember(old);
+            changed = true
+        }
         changed
     }
 }
@@ -786,6 +1075,42 @@ mod tests {
         assert_eq!(e.text(), "Hola Ñú\nDos");
     }
     #[test]
+    fn headings_and_fonts_persist() {
+        let mut e = Editor::new("<p>Música y café</p><p>Texto</p>");
+        e.page.sel = 3..3;
+        assert!(e.apply(Action::Heading(3)));
+        e.page.sel = 0..6;
+        e.apply(Action::Spacing(175));
+        e.apply(Action::Face(1));
+        e.apply(Action::Toggle(SUP));
+        e.apply(Action::Align(Alignment::Center));
+        let html = e.html();
+        assert!(html.contains(r#"<h3 style="text-align:center">"#));
+        assert!(html.contains("line-height:1.75"));
+        assert!(html.contains("Liberation Serif"));
+        assert!(html.contains("<sup>"));
+        let mut loaded = Editor::new(&html);
+        assert_eq!(loaded.safe_html(), html);
+        loaded.page.sel = 6..6;
+        let tail = loaded.split().unwrap();
+        assert_eq!(loaded.text(), "Música");
+        assert_eq!(tail.text(), " y café\nTexto");
+        assert!(tail.html().contains("<h3"));
+    }
+    #[test]
+    fn shorter_lines_align_with_cursor() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let p = Page::parse("<p>Hola</p><p>Una segunda línea</p>");
+            let mut g = ctx
+                .fonts(|f| f.layout_job(layout(&p.text, &p.styles, 500., false, Alignment::Right)));
+            align_lines(&mut g, Alignment::Right);
+            assert_eq!(g.rows.len(), 2);
+            assert!((g.rows[0].rect.right() - g.rows[1].rect.right()).abs() < 0.01);
+            assert!(g.rows[0].glyphs[0].pos.x > 0.);
+        });
+    }
+    #[test]
     fn native_keystrokes() {
         let ctx = egui::Context::default();
         let mut e = Editor::new("");
@@ -799,7 +1124,8 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.memory_mut(|m| m.request_focus(e.id));
-                        changed |= e.show(ui);
+                        changed |= e.controls(ui);
+                        changed |= e.body(ui, 10);
                     });
                 },
             );

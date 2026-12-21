@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod docs;
+mod canvas;
+mod mailview;
 mod editor;
 mod imap;
 mod inbox;
@@ -126,6 +128,33 @@ fn theme(ctx: &egui::Context) {
     let mut bold = p.clone();
     bold.insert(0, "bold".into());
     fonts.families.insert(FontFamily::Name("Bold".into()), bold);
+    for (name, data) in [
+        (
+            "Serif",
+            &include_bytes!("../fonts/LiberationSerif-Regular.ttf")[..],
+        ),
+        (
+            "Serif Bold",
+            &include_bytes!("../fonts/LiberationSerif-Bold.ttf")[..],
+        ),
+        (
+            "Mono",
+            &include_bytes!("../fonts/LiberationMono-Regular.ttf")[..],
+        ),
+        (
+            "Mono Bold",
+            &include_bytes!("../fonts/LiberationMono-Bold.ttf")[..],
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(data).into());
+        let mut fallback = fonts.families[&FontFamily::Proportional].clone();
+        fallback.insert(0, name.into());
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), fallback);
+    }
     ctx.set_fonts(fonts);
 }
 impl Brisa {

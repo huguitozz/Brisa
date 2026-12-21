@@ -269,6 +269,9 @@ pub struct Inbox {
     unread: bool,
     pub setup_request: Option<String>,
     new_label: String,
+    mime: Option<Option<String>>,
+    plain: bool,
+    recovery: Option<(i64, std::sync::mpsc::Receiver<Option<bool>>)>,
 }
 impl Inbox {
     pub fn invalidate(&mut self) {
@@ -276,6 +279,7 @@ impl Inbox {
     }
     fn reset(&mut self) {
         self.opened = None;
+        self.mime = None;
         self.checked.clear();
     }
     fn run(&mut self, db: &Connection, cmd: Command, notice: &mut String) -> Result<()> {
@@ -307,6 +311,9 @@ impl Inbox {
             }
             Command::Open(i) => {
                 post("/api/update", json!({"ids":[i],"unread":false}))?;
+                let me = self.data.as_ref().map(|d| s(&d["me"])).unwrap_or_default();
+                self.mime = crate::mail::read_mime(db, me, i)?;
+                self.plain = false;
                 self.opened = Some(i);
                 self.checked.clear();
             }
@@ -517,6 +524,7 @@ impl Inbox {
     }
     fn read(
         &mut self,
+        db: &Connection,
         ui: &mut Ui,
         m: &Value,
         me: &str,
@@ -555,12 +563,35 @@ impl Inbox {
                     ))
                     .color(look::muted()),
                 );
-                ui.add_space(20.);
-                ui.add(
-                    egui::Label::new(Text::new(s(&m["body"])).size(16.))
-                        .wrap()
-                        .selectable(true),
-                );
+                ui.add_space(10.);
+                if let Some(Some(html))=&self.mime {
+                    ui.horizontal(|ui|{
+                        ui.selectable_value(&mut self.plain,false,"Con formato");
+                        ui.selectable_value(&mut self.plain,true,"Texto plano");
+                    });
+                    ui.add_space(10.);
+                    if !self.plain {crate::mailview::show(ui,html);}
+                } else if self.mime.is_none() && crate::imap::enabled(me) && !matches!(s(&m["folder"]),"sent"|"draft") && m["label"]!="Importado" {
+                    if self.recovery.is_some() {
+                        ui.label("Buscando el original en el servidor…");
+                    } else if ui.button("Recuperar formato original").on_hover_text("Busca en INBOX el HTML de este mensaje antiguo. Se conserva el texto local.").clicked(){
+                        if let Some(path)=db.path(){
+                            let path=path.to_owned();
+                            let me=me.to_owned();
+                            let mid=id(m);
+                            let ctx=ui.ctx().clone();
+                            let (tx,rx)=std::sync::mpsc::channel();
+                            self.recovery=Some((mid,rx));
+                            std::thread::spawn(move||{
+                                let _=tx.send(crate::imap::recover(&path,&me,mid).ok());
+                                ctx.request_repaint();
+                            });
+                        }
+                    }
+                }
+                if self.plain || self.mime.as_ref().and_then(Option::as_ref).is_none(){
+                    ui.add(egui::Label::new(Text::new(s(&m["body"])).size(16.)).wrap().selectable(true));
+                }
                 ui.add_space(15.);
                 for f in arr(&m["attachments"]) {
                     if ui
@@ -753,6 +784,21 @@ impl Inbox {
         let Some(data) = self.data.clone() else {
             return;
         };
+        if let Some((mid, rx)) = &self.recovery {
+            let result = rx.try_recv();
+            if !matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+                *notice=match result{
+                    Ok(Some(true))=>"Formato original recuperado",
+                    Ok(Some(false))=>"El original solo contiene texto plano",
+                    _=>"No se pudo verificar un original único en INBOX. Se conserva el texto local."
+                }.into();
+                if self.opened == Some(*mid) {
+                    self.mime =
+                        crate::mail::read_mime(db, s(&data["me"]), *mid).unwrap_or_default();
+                }
+                self.recovery = None;
+            }
+        }
         let query = search.trim().to_lowercase();
         if self.query != query {
             self.query = query;
@@ -798,7 +844,7 @@ impl Inbox {
                     .iter()
                     .find(|m| Some(id(m)) == self.opened)
                 {
-                    self.read(ui, m, s(&data["me"]), &labels, &mut cmd);
+                    self.read(db, ui, m, s(&data["me"]), &labels, &mut cmd);
                 } else {
                     self.list(ui, &data, &labels, &mut cmd);
                 }
@@ -900,6 +946,41 @@ fn side_entry(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
+fn contact_label(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Ok(addresses) = mailparse::addrparse(raw) {
+        if let Some(mailparse::MailAddr::Single(first)) = addresses.first() {
+            let name = first
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| first.addr.strip_suffix("@local").unwrap_or(&first.addr));
+            return if addresses.len() > 1 {
+                format!("{name} +{}", addresses.len() - 1)
+            } else {
+                name.to_owned()
+            };
+        }
+    }
+    raw.strip_suffix("@local").unwrap_or(raw).to_owned()
+}
+
+#[test]
+fn compact_contacts() {
+    assert_eq!(
+        contact_label(r#""María, Ana" <ana@example.org>"#),
+        "María, Ana"
+    );
+    assert_eq!(contact_label("Google <alerts@example.org>"), "Google");
+    assert_eq!(contact_label("<alerts@example.org>"), "alerts@example.org");
+    assert_eq!(contact_label("ana@local"), "ana");
+    assert_eq!(
+        contact_label("Ana <ana@example.org>, bob@example.org"),
+        "Ana +1"
+    );
+}
+
 fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
     use egui::{Align2, FontId, Rect, pos2, vec2};
     let (r, response) =
@@ -973,10 +1054,12 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
         );
     }
     let sender = s(&m["sender"]);
+    let contact = if sender == me { s(&m["to"]) } else { sender };
+    let label = contact_label(contact);
     let name = if sender == me {
-        format!("Para: {}", s(&m["to"]))
+        format!("Para: {label}")
     } else {
-        sender.trim_end_matches("@local").to_owned()
+        label.clone()
     };
     let wide = r.width() > 640.;
     let right = r.right() - 9.;
@@ -990,7 +1073,7 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
             Color::from_rgb(197, 81, 49),
         ][sender.bytes().map(usize::from).sum::<usize>() % 4];
         p.circle_filled(c, 16., crate::mix(look::panel()..=tint, 0.19));
-        let initial = if sender == me { s(&m["to"]) } else { sender }
+        let initial = label
             .chars()
             .find(|c| c.is_alphanumeric())
             .unwrap_or('?')
@@ -1004,25 +1087,23 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
             look::text(tint),
         );
     }
-    let split = if wide { x + 244. } else { start };
+    let split = if wide {
+        start + (r.width() * 0.18).clamp(146., 255.)
+    } else {
+        start
+    };
     let primary = if unread { look::ink() } else { look::muted() };
     let draw = |left: f32, end: f32, y: f32, text: &str, size: f32, color: Color| {
         if end > left {
-            p.with_clip_rect(Rect::from_min_max(
-                pos2(left, r.top()),
-                pos2(end, r.bottom()),
-            ))
-            .text(
-                pos2(left, y),
-                Align2::LEFT_CENTER,
-                text,
-                if unread && size == 15. {
-                    FontId::new(size, egui::FontFamily::Name("Bold".into()))
-                } else {
-                    FontId::proportional(size)
-                },
-                color,
-            );
+            let font = if unread && size == 15. {
+                FontId::new(size, egui::FontFamily::Name("Bold".into()))
+            } else {
+                FontId::proportional(size)
+            };
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(end - left);
+            let galley = p.layout_job(job);
+            p.galley(pos2(left, y - galley.size().y / 2.), galley, color);
         }
     };
     draw(
@@ -1094,7 +1175,7 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
                 "Destacar"
             }
         }
-        _ => sender,
+        _ => contact,
     });
     click.then_some(code)
 }

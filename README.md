@@ -2,15 +2,40 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.2.0
+## Descargar Brisa 1.3.0
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.2.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. El instalador se instala para tu usuario y carece de firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.2.0/brisa_1.2.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.2.0_amd64.deb` desde Descargas. |
-| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.2.0/brisa-1.2.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
+| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.3.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.3.0/brisa_1.3.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.3.0_amd64.deb` desde Descargas. |
+| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.3.0/brisa-1.3.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.2.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.3.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.3
+
+### Correo con formato
+
+La bandeja muestra el nombre del remitente y abrevia los nombres largos con puntos suspensivos. Pasa el puntero por encima para consultar la dirección completa. Al abrir un mensaje puedes alternar entre **Con formato** y **Texto plano**.
+
+![Correo de prueba con estilos e imagen integrada](assets/correo.png)
+
+Brisa conserva el HTML al descargar mensajes por IMAP y al importar EML o MBOX. El visor nativo interpreta estilos básicos, imágenes PNG y JPEG, enlaces y botones. No ejecuta scripts. Las columnas de las tablas se muestran en vertical. Pulsa **Cargar imágenes externas** solo si confías en el remitente, ya que el servidor podría registrar la apertura.
+
+**¿Vienes de la versión 1.2?** Conecta tu cuenta, abre un mensaje antiguo y pulsa **Recuperar formato original**. Brisa busca una coincidencia única en INBOX mediante las cabeceras, el texto y los identificadores registrados. Si la encuentra, añade la versión HTML sin cambiar el estado del mensaje. Si el original se eliminó, carece de HTML o hay coincidencias ambiguas, seguirás viendo el texto guardado.
+
+### Documentos
+
+Abre una plantilla o documento pulsando en cualquier parte de la tarjeta o fila. Los botones de favoritos y opciones conservan su propia función.
+
+![Editor con una tabla, tareas e imagen en una sesión de prueba](assets/editor.png)
+
+- Selecciona texto para elegir entre tres familias de letra, seis niveles de encabezados, tamaños, colores, resaltado, subíndice y superíndice.
+- Ajusta la alineación del bloque y el interlineado del párrafo. Añade viñetas o numeración.
+- Inserta tablas editables, imágenes locales redimensionables y tareas marcables. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas.
+- Consulta el recuento de palabras y caracteres, el historial y el estado del autoguardado.
+
+Las capturas usan datos de prueba. Los instaladores se entregan vacíos.
 
 ## Primer inicio
 
@@ -34,7 +59,7 @@ Se omiten los mensajes de más de 12 MiB. El estado de lectura se importa al rec
 
 ## Documentos y datos
 
-El editor funciona sin conexión, conserva versiones y exporta a DOCX, HTML, TXT y PDF de texto. El formato complejo de los documentos importados puede variar. Conserva los originales. Puedes alternar el modo claro y oscuro.
+El editor funciona sin conexión, conserva versiones y exporta a DOCX, HTML, TXT y PDF con formato. Las tablas de Word admiten celdas simples. El PDF utiliza fuentes estándar y sustituye los caracteres que quedan fuera de WinAnsi. El formato complejo de los documentos importados puede variar. Conserva los originales. Puedes alternar el modo claro y oscuro.
 
 Usa **Crear copia** antes de actualizar y cierra Brisa al instalar. Los perfiles comparten la base local. Tanto esta como las copias contienen mensajes y documentos sin cifrar. La desinstalación conserva tus datos.
 
@@ -42,6 +67,8 @@ Usa **Crear copia** antes de actualizar y cierra Brisa al instalar. Los perfiles
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\Brisa\datos\brisa.sqlite` |
 | Linux | `$XDG_DATA_HOME/brisa/brisa.sqlite` o `~/.local/share/brisa/brisa.sqlite` |
+
+[Descargas de la versión anterior](downloads/v1.2.0)
 
 ## Compilar
 

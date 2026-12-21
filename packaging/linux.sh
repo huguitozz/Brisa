@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo build --release --locked
-version=1.2.0
+version=1.3.0
 out="$PWD/downloads/v$version"
 mkdir -p "$out"
 tmp=$(mktemp -d)

@@ -61,6 +61,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         s.spacing.item_spacing = vec2(8., 7.);
         s.spacing.button_padding = vec2(10., 6.);
         s.spacing.interact_size.y = 30.;
+        s.text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(13.));
         for style in [egui::TextStyle::Button, egui::TextStyle::Body] {
             s.text_styles.insert(style, egui::FontId::proportional(15.));
         }

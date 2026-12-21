@@ -109,7 +109,7 @@ fn enqueue(db: &Connection, source: &str, mut ids: Vec<u32>) -> Result<Vec<u32>>
     tx.commit()?;
     Ok(queue)
 }
-fn download(db: &Connection, me: &str) -> Result<Value> {
+fn connect(me: &str) -> Result<(::imap::Session<native_tls::TlsStream<TcpStream>>, String)> {
     let (host, user, password, port, oauth) = if let Some(c) = crate::setup::session(me) {
         {
             let secret = c.credential()?;
@@ -137,6 +137,11 @@ fn download(db: &Connection, me: &str) -> Result<Value> {
         json!(host),
         json!(user)
     );
+    Ok((session, source))
+}
+
+fn download(db: &Connection, me: &str) -> Result<Value> {
+    let (mut session, source) = connect(me)?;
     let search = match cursor(db, &source)? {
         Some(uid) => format!("UID {}:*", uid.saturating_add(1)),
         None => "ALL".to_owned(),
@@ -203,7 +208,7 @@ fn store(db: &Connection, me: &str, source: &str, pending: Batch) -> Result<Valu
             continue;
         };
         let point = tx.savepoint()?;
-        match crate::mail::import_message(&point, me, &raw, unread, "") {
+        match crate::mail::import_message(&point, me, &raw, unread, "", Some((source, uid))) {
             Ok(()) => {
                 point.commit()?;
                 count += 1;
@@ -293,5 +298,116 @@ fn ultimos_cien_y_solo_nuevos() -> Result<()> {
     assert_eq!(enqueue(&db, "B", (1..=152).collect())?.len(), 152);
     db.execute("INSERT INTO imap_seen VALUES('vieja',930)", [])?;
     assert_eq!(enqueue(&db, "vieja", vec![928, 930, 932])?, vec![932]);
+    Ok(())
+}
+
+// Las versiones antiguas registraban qué UIDs habían visto pero no su fila.
+// Comparar primero cabeceras, después el texto local, sin mover el cursor.
+pub fn recover(path: &str, me: &str, mid: i64) -> Result<bool> {
+    use crate::mail::MessageKey;
+    ensure!(enabled(me), "Conecta la cuenta primero.");
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let (key, _) = MessageKey::legacy(&db, me, mid)?;
+    let (mut session, source) = connect(me)?;
+    let start = key.date - chrono::Duration::days(1);
+    let end = key.date + chrono::Duration::days(2);
+    let found = session.uid_search(format!(
+        "SENTSINCE {} SENTBEFORE {}",
+        start.format("%d-%b-%Y"),
+        end.format("%d-%b-%Y")
+    ))?;
+    let mut ids = Vec::new();
+    let mut known =
+        db.prepare("SELECT EXISTS(SELECT 1 FROM imap_seen WHERE source=? AND uid=?)")?;
+    for uid in found {
+        if known.query_row(params![source, uid], |r| r.get::<_, bool>(0))? {
+            ids.push(uid);
+        }
+    }
+    ensure!(ids.len() <= 1000, "Demasiados candidatos.");
+    let mut candidate = None;
+    for chunk in ids.chunks(32) {
+        let set = chunk
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = session.uid_fetch(set, "(UID BODY.PEEK[HEADER]<0.32769>)")?;
+        for row in rows.iter() {
+            let Some(uid) = row.uid.filter(|uid| chunk.contains(uid)) else {
+                continue;
+            };
+            let header = row.header().context("Faltan cabeceras")?;
+            ensure!(header.len() <= 32768, "Cabecera demasiado extensa");
+            let (headers, _) = mailparse::parse_headers(header)?;
+            if MessageKey::from_headers(&headers, me) == key {
+                ensure!(candidate.is_none(), "Coincidencia ambigua");
+                candidate = Some(uid);
+            }
+        }
+    }
+    let uid = candidate.context("No hay coincidencia")?;
+    let rows = session.uid_fetch(
+        uid.to_string(),
+        format!("(UID BODY.PEEK[]<0.{}>)", LIMIT + 1),
+    )?;
+    let raw = rows
+        .iter()
+        .find(|f| f.uid == Some(uid))
+        .and_then(|f| f.body())
+        .context("Sin mensaje")?;
+    ensure!(raw.len() <= LIMIT, "Mensaje demasiado grande");
+    let result = restore_mime(&db, me, mid, &source, uid, raw);
+    let _ = session.logout();
+    result
+}
+fn restore_mime(
+    db: &Connection,
+    me: &str,
+    mid: i64,
+    source: &str,
+    uid: u32,
+    raw: &[u8],
+) -> Result<bool> {
+    let msg = crate::mail::decode_message(me, raw)?;
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let (key, body) = crate::mail::MessageKey::legacy(&tx, me, mid)?;
+    ensure!(
+        key == msg.key && body == msg.body,
+        "Los datos no coinciden."
+    );
+    ensure!(
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM imap_seen WHERE source=? AND uid=?)",
+            params![source, uid],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "UID desconocido"
+    );
+    let rich = msg.html.is_some();
+    crate::mail::save_mime(&tx, mid, msg.html, Some((source, uid)))?;
+    tx.commit()?;
+    Ok(rich)
+}
+#[test]
+fn recover_only_matching_message() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    crate::mail::init(&db)?;
+    schema(&db)?;
+    let raw=b"From: a@example.org\r\nSubject: Prueba\r\nDate: Tue, 15 Dec 2026 10:11:12 +0100\r\nContent-Type: text/html\r\n\r\n<b>Hola</b>";
+    store(&db, "me", "A", vec![(3, Some((raw.to_vec(), true)))])?;
+    db.execute("DELETE FROM mail_mime", [])?;
+    assert!(restore_mime(&db, "me", 1, "A", 4, raw).is_err());
+    let mut wrong = raw.to_vec();
+    wrong.extend(b"otro");
+    assert!(restore_mime(&db, "me", 1, "A", 3, &wrong).is_err());
+    assert!(restore_mime(&db, "me", 1, "A", 3, raw)?);
+    assert!(restore_mime(&db, "me", 1, "A", 3, raw).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM messages WHERE unread=1", [], |r| {
+            r.get::<_, usize>(0)
+        })?,
+        1
+    );
     Ok(())
 }

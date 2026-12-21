@@ -1,4 +1,4 @@
-BRISA 1.2  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.3  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -58,4 +58,14 @@ Sincronización
 --------------
 Brisa consulta la bandeja de entrada automáticamente al conectar y cada dos minutos mientras esté abierta. «Actualizar» fuerza una revisión. El estado aparece bajo la cuenta. Al conectar una cuenta nueva se importan los últimos 100 correos de INBOX, o todos si hay menos. A partir de ahí solo se descargan los nuevos, incluso si llegan más de 100. Las cuentas de versiones anteriores conservan el último identificador procesado. Se omiten mensajes de más de 12 MiB. Se respeta el estado inicial de lectura. El borrado, etiquetado y los cambios de lectura posteriores son locales. No sincroniza carpetas externas ni sube estos cambios al servidor.
 
-El modo claro u oscuro se recuerda. Los mensajes pueden importarse desde EML o MBOX. El editor admite formato básico, historial y exportación DOCX, HTML, TXT y PDF de texto. Conserva los archivos originales, sobre todo si tienen imágenes o tablas.
+Leer el correo con formato
+--------------------------
+Brisa conserva las versiones HTML y de texto al recibir o importar mensajes. Cambia entre «Con formato» y «Texto plano». El visor interpreta estilos comunes, botones e imágenes JPEG y PNG. Los diseños de varias columnas se apilan y algunos estilos se simplifican. Las imágenes externas solo se solicitan al pulsar «Cargar imágenes externas». El servidor de imágenes puede registrar la apertura. Comprueba el dominio de los enlaces antes de abrirlos.
+
+Si instalaste una versión anterior, conecta la cuenta, abre un mensaje y pulsa «Recuperar formato original». Brisa solo añade el HTML si encuentra una coincidencia inequívoca en INBOX. Si el original ya no está disponible o solo incluía texto, se conserva la vista de texto.
+
+Documentos
+----------
+Pulsa en la fila de un documento para abrirlo. Selecciona texto para cambiar el estilo o sitúa el cursor para escribir con el formato elegido. Usa Insertar para añadir bloques de texto, tablas, imágenes PNG/JPEG y listas de tareas. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas. Para quitar la última fila o columna de una tabla, vacíala primero. Los márgenes ajustan la vista.
+
+El autoguardado es local. Usa Historial para volver a una versión anterior. Los documentos admiten hasta 16 MB con las imágenes incluidas, con un máximo de 24 imágenes. Conserva los originales al importar documentos de otras aplicaciones. DOCX admite hasta 10 MiB y tablas sencillas. Los diseños complejos pueden variar. El PDF usa fuentes estándar y sustituye los caracteres que no puede representar. HTML conserva las imágenes incrustadas. TXT solo incluye texto.
