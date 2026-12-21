@@ -1,8 +1,9 @@
-//! Descarga automática de INBOX en modo de solo lectura.
-use anyhow::{Context, Result, anyhow, ensure};
+//! Sincronización IMAP bidireccional de carpetas, banderas y cola de salida.
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
@@ -34,6 +35,49 @@ pub fn login(
     client
         .login(user, password)
         .map_err(|_| anyhow!("El servidor rechazó el acceso."))
+}
+
+struct Xoauth2 {
+    user: String,
+    token: String,
+}
+impl ::imap::Authenticator for Xoauth2 {
+    type Response = String;
+    fn process(&self, _challenge: &[u8]) -> Self::Response {
+        format!(
+            "user={}\u{1}auth=Bearer {}\u{1}\u{1}",
+            self.user, self.token
+        )
+    }
+}
+
+pub fn login_account(
+    account: &crate::setup::Account,
+) -> Result<::imap::Session<native_tls::TlsStream<TcpStream>>> {
+    let tcp = (account.imap.as_str(), 993)
+        .to_socket_addrs()?
+        .find_map(|addr| TcpStream::connect_timeout(&addr, TIMEOUT).ok())
+        .context("Sin conexión IMAP")?;
+    tcp.set_read_timeout(Some(TIMEOUT))?;
+    tcp.set_write_timeout(Some(TIMEOUT))?;
+    let tls = native_tls::TlsConnector::new()?
+        .connect(&account.imap, tcp)
+        .map_err(|_| anyhow!("Error TLS"))?;
+    let mut client = ::imap::Client::new(tls);
+    client.read_greeting()?;
+    if account.oauth() {
+        let auth = Xoauth2 {
+            user: account.email.clone(),
+            token: account.access_token.clone(),
+        };
+        client
+            .authenticate("XOAUTH2", &auth)
+            .map_err(|_| anyhow!("El servidor rechazó OAuth. Vuelve a conectar la cuenta."))
+    } else {
+        client
+            .login(&account.imap_user, &account.password)
+            .map_err(|_| anyhow!("El servidor rechazó el acceso."))
+    }
 }
 
 pub fn enabled(me: &str) -> bool {
@@ -94,79 +138,669 @@ fn enqueue(db: &Connection, source: &str, mut ids: Vec<u32>) -> Result<Vec<u32>>
     tx.commit()?;
     Ok(queue)
 }
-fn connect(me: &str) -> Result<(::imap::Session<native_tls::TlsStream<TcpStream>>, String)> {
-    let (host, user, password, port) = if let Some(c) = crate::setup::session(me) {
-        (c.imap, c.imap_user, c.password, 993u16)
-    } else {
-        (
-            env::var("IMAP_HOST")?.to_lowercase(),
-            env::var("IMAP_USER")?,
-            env::var("IMAP_PASSWORD")?,
-            env::var("IMAP_PORT")
-                .unwrap_or_else(|_| "993".into())
-                .parse::<u16>()?,
-        )
-    };
-    let mut session = login(&host, port, &user, &password)?;
+type Session = ::imap::Session<native_tls::TlsStream<TcpStream>>;
+
+fn account_for(me: &str) -> Result<crate::setup::Account> {
+    if let Some(mut account) = crate::setup::session(me) {
+        crate::account::ensure_fresh(&mut account)?;
+        return Ok(account);
+    }
+    ensure!(enabled(me), "IMAP no está configurado para este buzón.");
+    Ok(crate::setup::Account {
+        email: me.to_owned(),
+        password: env::var("IMAP_PASSWORD")?,
+        imap: env::var("IMAP_HOST")?.to_lowercase(),
+        smtp: env::var("SMTP_HOST").unwrap_or_default(),
+        port: env::var("SMTP_PORT")
+            .unwrap_or_else(|_| "465".into())
+            .parse()
+            .unwrap_or(465),
+        imap_user: env::var("IMAP_USER")?,
+        auth_kind: "password".into(),
+        ..Default::default()
+    })
+}
+
+fn connect(me: &str) -> Result<(Session, String)> {
+    // Compatibilidad con la recuperación de formato de versiones antiguas.
+    let account = account_for(me)?;
+    let mut session = login_account(&account)?;
     let validity = session
         .examine("INBOX")?
         .uid_validity
         .context("Falta UIDVALIDITY.")?;
     let source = format!(
-        "[{}, {}, {port}, {}, {validity}]",
+        "[{}, {}, 993, {}, {validity}]",
         json!(me),
-        json!(host),
-        json!(user)
+        json!(account.imap),
+        json!(account.imap_user)
     );
     Ok((session, source))
 }
 
-fn download(db: &Connection, me: &str) -> Result<Value> {
-    let (mut session, source) = connect(me)?;
-    let search = match cursor(db, &source)? {
-        Some(uid) => format!("UID {}:*", uid.saturating_add(1)),
-        None => "ALL".to_owned(),
+#[derive(Clone, Debug, PartialEq)]
+struct RemoteFolder {
+    remote: String,
+    local: String,
+    delimiter: String,
+    attributes: String,
+    selectable: bool,
+    virtual_folder: bool,
+}
+
+pub fn classify_folder(remote: &str, attributes: &str) -> String {
+    let attrs = attributes.to_ascii_lowercase();
+    if remote.eq_ignore_ascii_case("INBOX") || attrs.contains("\\inbox") {
+        return "inbox".into();
+    }
+    if attrs.contains("\\sent") {
+        return "sent".into();
+    }
+    if attrs.contains("\\drafts") {
+        return "draft".into();
+    }
+    if attrs.contains("\\trash") {
+        return "trash".into();
+    }
+    if attrs.contains("\\junk") {
+        return "spam".into();
+    }
+    if attrs.contains("\\archive") {
+        return "archive".into();
+    }
+    let lower = remote.to_ascii_lowercase();
+    let leaf = lower
+        .rsplit(['/', '.'])
+        .next()
+        .unwrap_or(&lower)
+        .trim()
+        .trim_matches(['[', ']']);
+    let local = match leaf {
+        "sent" | "sent items" | "sent mail" | "enviados" | "correos enviados" => "sent",
+        "drafts" | "draft" | "borradores" => "draft",
+        "trash" | "deleted" | "deleted items" | "papelera" | "eliminados" => "trash",
+        "junk" | "spam" | "junk e-mail" | "correo no deseado" | "no deseado" => "spam",
+        "archive" | "archives" | "archivados" | "archivo" => "archive",
+        "inbox" | "bandeja de entrada" | "recibidos" => "inbox",
+        _ => return format!("custom:{remote}"),
     };
-    let ids = enqueue(
-        db,
-        &source,
-        session.uid_search(search)?.into_iter().collect(),
-    )?;
-    let (mut count, mut skipped) = (0u64, 0u64);
-    let mut pending = Vec::new();
-    let mut total = 0;
-    let query = format!("(UID FLAGS BODY.PEEK[]<0.{}>)", LIMIT + 1);
-    for uid in ids {
-        let response = session.uid_fetch(uid.to_string(), &query)?;
-        let Some((raw, unread)) = response.iter().find(|f| f.uid == Some(uid)).and_then(|f| {
-            f.body()
-                .map(|b| (b, !f.flags().contains(&::imap::types::Flag::Seen)))
-        }) else {
-            // Ha desaparecido entre SEARCH y FETCH.
-            db.execute(
-                "DELETE FROM imap_pending WHERE source=? AND uid=?",
-                params![source, uid],
-            )?;
-            continue;
+    local.to_owned()
+}
+
+fn discover_folders(
+    session: &mut Session,
+    db: &Connection,
+    me: &str,
+) -> Result<Vec<RemoteFolder>> {
+    let names = session.list(Some(""), Some("*"))?;
+    let mut folders = Vec::new();
+    for name in names.iter() {
+        let remote = name.name().to_owned();
+        let attributes = name
+            .attributes()
+            .iter()
+            .map(|attr| format!("{attr:?}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let selectable = !name
+            .attributes()
+            .contains(&::imap::types::NameAttribute::NoSelect);
+        let lower = remote.to_ascii_lowercase();
+        let virtual_folder = attributes.to_ascii_lowercase().contains("all")
+            || lower.contains("all mail")
+            || lower.contains("todos los mensajes")
+            || lower.contains("important")
+            || lower.contains("importantes")
+            || lower.contains("starred")
+            || lower.contains("destacados");
+        let folder = RemoteFolder {
+            local: classify_folder(&remote, &attributes),
+            remote,
+            delimiter: name.delimiter().unwrap_or_default().to_owned(),
+            attributes,
+            selectable,
+            virtual_folder,
         };
-        if raw.len() > LIMIT {
-            pending.push((uid, None));
-        } else {
-            total += raw.len();
-            pending.push((uid, Some((raw.to_vec(), unread))));
-        }
-        if pending.len() >= 25 || total >= 2 * LIMIT {
-            let done = store(db, me, &source, std::mem::take(&mut pending))?;
-            count += done["count"].as_u64().unwrap_or(0);
-            skipped += done["skipped"].as_u64().unwrap_or(0);
-            total = 0;
+        db.execute(
+            r#"INSERT INTO mail_folders(owner,remote_name,local_folder,delimiter,attributes)
+               VALUES(?,?,?,?,?) ON CONFLICT(owner,remote_name) DO UPDATE SET
+               local_folder=excluded.local_folder,delimiter=excluded.delimiter,
+               attributes=excluded.attributes"#,
+            params![me, folder.remote, folder.local, folder.delimiter, folder.attributes],
+        )?;
+        folders.push(folder);
+    }
+    if !folders.iter().any(|f| f.local == "inbox") {
+        folders.insert(
+            0,
+            RemoteFolder {
+                remote: "INBOX".into(),
+                local: "inbox".into(),
+                delimiter: String::new(),
+                attributes: String::new(),
+                selectable: true,
+                virtual_folder: false,
+            },
+        );
+    }
+    // Primero las carpetas del sistema; después las personalizadas.
+    folders.sort_by_key(|folder| match folder.local.as_str() {
+        "inbox" => 0,
+        "sent" => 1,
+        "draft" => 2,
+        "archive" => 3,
+        "spam" => 4,
+        "trash" => 5,
+        _ => 6,
+    });
+    folders.dedup_by(|a, b| a.remote == b.remote);
+    folders.truncate(120);
+    Ok(folders)
+}
+
+fn flags_text(flags: &[::imap::types::Flag<'_>]) -> String {
+    flags
+        .iter()
+        .map(|flag| flag.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn keyword_label(flags: &str) -> String {
+    flags
+        .split_whitespace()
+        .find(|flag| !flag.starts_with('\\') && !flag.starts_with('$'))
+        .unwrap_or_default()
+        .replace('_', " ")
+}
+
+fn sync_folder(
+    session: &mut Session,
+    db: &Connection,
+    me: &str,
+    folder: &RemoteFolder,
+    report: &mut Value,
+) -> Result<()> {
+    if !folder.selectable || folder.virtual_folder {
+        return Ok(());
+    }
+    let mailbox = session.select(&folder.remote)?;
+    let validity = mailbox.uid_validity.context("Falta UIDVALIDITY")?;
+    let previous_validity: Option<i64> = db
+        .query_row(
+            "SELECT uidvalidity FROM mail_folders WHERE owner=? AND remote_name=?",
+            params![me, folder.remote],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    if previous_validity.is_some_and(|old| old != i64::from(validity)) {
+        // UIDVALIDITY cambió: los UID antiguos ya no identifican mensajes.
+        db.execute(
+            "DELETE FROM messages WHERE owner=? AND remote_folder=? AND remote_uid IS NOT NULL",
+            params![me, folder.remote],
+        )?;
+        db.execute(
+            "UPDATE mail_folders SET highest_uid=0,partial=0 WHERE owner=? AND remote_name=?",
+            params![me, folder.remote],
+        )?;
+    }
+    let remote_uids: HashSet<u32> = session.uid_search("ALL")?;
+    let known: HashMap<u32, i64> = {
+        let mut stmt = db.prepare(
+            "SELECT remote_uid,id FROM messages WHERE owner=? AND remote_folder=? AND remote_uid IS NOT NULL AND remote_uidvalidity=?",
+        )?;
+        let rows = stmt.query_map(params![me, folder.remote, validity], |r| {
+            Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
+    };
+    // Borrados y movimientos hechos en otro cliente.
+    for (uid, mid) in &known {
+        if !remote_uids.contains(uid) {
+            db.execute("DELETE FROM messages WHERE id=? AND owner=?", params![mid, me])?;
+            report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
         }
     }
+    // Banderas de mensajes ya conocidos, en lotes.
+    let known_uids: Vec<u32> = known
+        .keys()
+        .copied()
+        .filter(|uid| remote_uids.contains(uid))
+        .collect();
+    for chunk in known_uids.chunks(200) {
+        let set = chunk
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        if set.is_empty() {
+            continue;
+        }
+        let fetches = session.uid_fetch(set, "(UID FLAGS)")?;
+        for fetch in fetches.iter() {
+            let Some(uid) = fetch.uid else { continue };
+            let Some(mid) = known.get(&uid) else { continue };
+            let flags = flags_text(fetch.flags());
+            let label = keyword_label(&flags);
+            db.execute(
+                r#"UPDATE messages SET unread=?,starred=?,answered=?,remote_flags=?,
+                   label=CASE WHEN ?<>'' THEN ? ELSE label END,
+                   folder=CASE WHEN folder IN ('snoozed','scheduled') THEN folder ELSE ? END
+                   WHERE id=? AND owner=?"#,
+                params![
+                    !flags.contains("\\Seen"),
+                    flags.contains("\\Flagged"),
+                    flags.contains("\\Answered"),
+                    flags,
+                    label,
+                    label,
+                    folder.local,
+                    mid,
+                    me
+                ],
+            )?;
+        }
+    }
+    // Mensajes nuevos. La primera vez se traen los 500 más recientes por
+    // carpeta; después, hasta 1000 nuevos por pasada, de más nuevo a más viejo.
+    let mut new_uids: Vec<u32> = remote_uids
+        .iter()
+        .copied()
+        .filter(|uid| !known.contains_key(uid))
+        .collect();
+    new_uids.sort_unstable_by(|a, b| b.cmp(a));
+    let first_sync = previous_validity.is_none() && known.is_empty();
+    let cap = if first_sync { 500 } else { 1000 };
+    let partial = new_uids.len() > cap;
+    new_uids.truncate(cap);
+    let query = format!("(UID FLAGS BODY.PEEK[]<0.{}>)", LIMIT + 1);
+    for uid in new_uids {
+        let fetches = session.uid_fetch(uid.to_string(), &query)?;
+        let Some(fetch) = fetches.iter().find(|f| f.uid == Some(uid)) else {
+            continue;
+        };
+        let flags = flags_text(fetch.flags());
+        let unread = !flags.contains("\\Seen");
+        let starred = flags.contains("\\Flagged");
+        let label = keyword_label(&flags);
+        let raw = fetch.body().unwrap_or_default();
+        let owned;
+        let raw = if raw.len() > LIMIT {
+            report["skipped"] = json!(report["skipped"].as_u64().unwrap_or_default() + 1);
+            let headers = session.uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[HEADER])")?;
+            let header = headers
+                .iter()
+                .find(|f| f.uid == Some(uid))
+                .and_then(|f| f.header())
+                .unwrap_or_default();
+            owned = [
+                header,
+                "\r\n[Mensaje demasiado grande para descargarlo completo en Brisa. Consúltalo en el servidor.]\r\n".as_bytes(),
+            ]
+            .concat();
+            &owned
+        } else {
+            raw
+        };
+        let mid = match crate::mail::import_remote_message(
+            db,
+            me,
+            raw,
+            unread,
+            starred,
+            &label,
+            &folder.local,
+            Some((&folder.remote, uid)),
+            Some(validity),
+            &flags,
+        ) {
+            Ok(mid) => mid,
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+            Err(_) => {
+                report["skipped"] = json!(report["skipped"].as_u64().unwrap_or_default() + 1);
+                continue;
+            }
+        };
+        report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
+        if folder.local == "inbox" {
+            let notify = crate::mail::apply_rules(db, me, mid).unwrap_or(true);
+            if unread && notify {
+                report["count"] = json!(report["count"].as_u64().unwrap_or_default() + 1);
+                if let Ok((sender, subject)) = db.query_row(
+                    "SELECT sender,subject FROM messages WHERE id=?",
+                    [mid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    if let Some(items) = report["notifications"].as_array_mut() {
+                        if items.len() < 10 {
+                            items.push(json!({"id":mid,"owner":me,"sender":sender,"subject":subject}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    db.execute(
+        r#"INSERT INTO mail_folders(owner,remote_name,local_folder,delimiter,attributes,
+           uidvalidity,uidnext,highest_uid,partial,last_sync) VALUES(?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(owner,remote_name) DO UPDATE SET local_folder=excluded.local_folder,
+           uidvalidity=excluded.uidvalidity,uidnext=excluded.uidnext,
+           highest_uid=excluded.highest_uid,partial=excluded.partial,last_sync=excluded.last_sync"#,
+        params![
+            me,
+            folder.remote,
+            folder.local,
+            folder.delimiter,
+            folder.attributes,
+            validity,
+            mailbox.uid_next,
+            remote_uids.iter().max().copied().unwrap_or_default(),
+            partial,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
+fn quote_mailbox(name: &str) -> String {
+    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn target_remote(
+    session: &mut Session,
+    db: &Connection,
+    me: &str,
+    target: &str,
+) -> Result<String> {
+    if let Some(remote) = target.strip_prefix("custom:") {
+        return Ok(remote.to_owned());
+    }
+    if let Ok(remote) = db.query_row(
+        "SELECT remote_name FROM mail_folders WHERE owner=? AND local_folder=? ORDER BY remote_name LIMIT 1",
+        params![me, target],
+        |r| r.get::<_, String>(0),
+    ) {
+        return Ok(remote);
+    }
+    let remote = match target {
+        "inbox" => "INBOX",
+        "sent" => "Sent",
+        "draft" => "Drafts",
+        "trash" => "Trash",
+        "spam" => "Junk",
+        "archive" => "Archive",
+        _ => target,
+    }
+    .to_owned();
+    if target != "inbox" {
+        let _ = session.create(&remote);
+        let _ = session.subscribe(&remote);
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO mail_folders(owner,remote_name,local_folder) VALUES(?,?,?)",
+        params![me, remote, target],
+    )?;
+    Ok(remote)
+}
+
+fn payload_uid(payload: &Value) -> Result<u32> {
+    payload["remote_uid"]
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .context("La operación no tiene UID remoto")
+}
+
+fn store_flag(
+    session: &mut Session,
+    uid: u32,
+    add: bool,
+    flag: &str,
+) -> Result<()> {
+    session.uid_store(
+        uid.to_string(),
+        format!("{}FLAGS.SILENT ({flag})", if add { "+" } else { "-" }),
+    )?;
+    Ok(())
+}
+
+fn expunge_uid(session: &mut Session, uid: u32, capabilities: &(bool, bool)) -> Result<()> {
+    if capabilities.1 {
+        session.uid_expunge(uid.to_string())?;
+    } else {
+        session.expunge()?;
+    }
+    Ok(())
+}
+
+fn raw_for_append(db: &Connection, owner: &str, mid: i64) -> Result<Vec<u8>> {
+    if let Some(raw) = crate::mail::read_raw(db, owner, mid)? {
+        if !raw.is_empty() {
+            return Ok(raw);
+        }
+    }
+    let (sender, to, cc, subject, body, date, message_id): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = db.query_row(
+        r#"SELECT sender,"to",cc,subject,body,date,message_id FROM messages WHERE id=? AND owner=?"#,
+        params![mid, owner],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
+    )?;
+    Ok(format!(
+        "From: {sender}\r\nTo: {to}\r\nCc: {cc}\r\nSubject: {subject}\r\nDate: {date}\r\nMessage-ID: <{message_id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}"
+    )
+    .into_bytes())
+}
+
+fn process_operation(
+    session: &mut Session,
+    db: &Connection,
+    me: &str,
+    action: &str,
+    message_id: Option<i64>,
+    payload: &Value,
+    capabilities: &(bool, bool),
+) -> Result<()> {
+    match action {
+        "create_folder" => {
+            let remote = payload["remote"].as_str().context("Falta la carpeta")?;
+            match session.create(remote) {
+                Ok(()) => {}
+                Err(error) if error.to_string().to_ascii_lowercase().contains("exist") => {}
+                Err(error) => return Err(error.into()),
+            }
+            let _ = session.subscribe(remote);
+        }
+        "rename_folder" => {
+            session.rename(
+                payload["remote"].as_str().context("Falta la carpeta")?,
+                payload["new_remote"].as_str().context("Falta el nuevo nombre")?,
+            )?;
+        }
+        "delete_folder" => {
+            session.delete(payload["remote"].as_str().context("Falta la carpeta")?)?;
+        }
+        "append_sent" | "replace_draft" => {
+            let mid = message_id.context("Falta el mensaje")?;
+            let target = if action == "append_sent" { "sent" } else { "draft" };
+            let remote = target_remote(session, db, me, target)?;
+            let raw = raw_for_append(db, me, mid)?;
+            let flags: &[::imap::types::Flag<'_>] = if target == "draft" {
+                &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen]
+            } else {
+                &[::imap::types::Flag::Seen]
+            };
+            session.append_with_flags(&remote, raw, flags)?;
+            if action == "replace_draft" {
+                if let (Some(old_folder), Ok(old_uid)) = (
+                    payload["remote_folder"].as_str().filter(|s| !s.is_empty()),
+                    payload_uid(payload),
+                ) {
+                    if old_folder != remote || payload["remote_uid"].is_number() {
+                        session.select(old_folder)?;
+                        store_flag(session, old_uid, true, "\\Deleted")?;
+                        expunge_uid(session, old_uid, capabilities)?;
+                    }
+                }
+            }
+            db.execute(
+                "UPDATE messages SET remote_folder=?,remote_uid=NULL,remote_uidvalidity=NULL WHERE id=? AND owner=?",
+                params![remote, mid, me],
+            )?;
+        }
+        "flags" | "label" | "move" | "delete" => {
+            let source = payload["remote_folder"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("El mensaje aún no está en el servidor")?;
+            let uid = payload_uid(payload)?;
+            session.select(source)?;
+            match action {
+                "flags" => {
+                    if let Some(unread) = payload["unread"].as_bool() {
+                        store_flag(session, uid, !unread, "\\Seen")?;
+                    }
+                    if let Some(starred) = payload["starred"].as_bool() {
+                        store_flag(session, uid, starred, "\\Flagged")?;
+                    }
+                    if payload["answered"] == true {
+                        store_flag(session, uid, true, "\\Answered")?;
+                    }
+                }
+                "label" => {
+                    let label = payload["label"].as_str().unwrap_or_default();
+                    let keyword: String = label
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                        .collect();
+                    if !keyword.is_empty() {
+                        store_flag(session, uid, true, &keyword)?;
+                    }
+                }
+                "move" => {
+                    let target = payload["target"].as_str().context("Falta el destino")?;
+                    let remote = target_remote(session, db, me, target)?;
+                    if remote != source {
+                        if capabilities.0 {
+                            session.uid_mv(uid.to_string(), quote_mailbox(&remote))?;
+                        } else {
+                            session.uid_copy(uid.to_string(), quote_mailbox(&remote))?;
+                            store_flag(session, uid, true, "\\Deleted")?;
+                            expunge_uid(session, uid, capabilities)?;
+                        }
+                        if let Some(mid) = message_id {
+                            db.execute(
+                                "UPDATE messages SET remote_folder=?,remote_uid=NULL,remote_uidvalidity=NULL WHERE id=? AND owner=?",
+                                params![remote, mid, me],
+                            )?;
+                        }
+                    }
+                }
+                "delete" => {
+                    store_flag(session, uid, true, "\\Deleted")?;
+                    expunge_uid(session, uid, capabilities)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => bail!("Operación IMAP desconocida: {action}"),
+    }
+    Ok(())
+}
+
+fn process_outbox(
+    session: &mut Session,
+    db: &Connection,
+    me: &str,
+    capabilities: &(bool, bool),
+    report: &mut Value,
+) -> Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let operations = {
+        let mut stmt = db.prepare(
+            "SELECT id,message_id,action,payload,attempts FROM mail_outbox WHERE owner=? AND state IN ('pending','error') AND (next_try='' OR next_try<=?) ORDER BY id LIMIT 100",
+        )?;
+        let rows = stmt.query_map(params![me, now], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, message_id, action, payload, attempts) in operations {
+        let payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+        match process_operation(session, db, me, &action, message_id, &payload, capabilities) {
+            Ok(()) => {
+                db.execute("DELETE FROM mail_outbox WHERE id=?", [id])?;
+                report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
+            }
+            Err(error) => {
+                let delay = [30, 120, 600, 1800, 3600]
+                    .get(attempts.min(4) as usize)
+                    .copied()
+                    .unwrap_or(3600);
+                db.execute(
+                    "UPDATE mail_outbox SET state='error',attempts=attempts+1,next_try=?,last_error=?,updated=? WHERE id=?",
+                    params![
+                        (chrono::Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339(),
+                        error.to_string(),
+                        chrono::Utc::now().to_rfc3339(),
+                        id
+                    ],
+                )?;
+                if let Some(errors) = report["errors"].as_array_mut() {
+                    errors.push(json!(format!("{action}: {error}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn download(db: &Connection, me: &str) -> Result<Value> {
+    let account = account_for(me)?;
+    let mut session = login_account(&account)?;
+    let capabilities = session
+        .capabilities()
+        .map(|caps| (caps.has_str("MOVE"), caps.has_str("UIDPLUS")))
+        .unwrap_or_default();
+    let mut report = json!({
+        "count":0,"skipped":0,"changed":0,"notifications":[],"errors":[]
+    });
+    let folders = discover_folders(&mut session, db, me)?;
+    // Primero se suben los cambios locales; después se reconcilia el servidor.
+    process_outbox(&mut session, db, me, &capabilities, &mut report)?;
+    for folder in &folders {
+        if let Err(error) = sync_folder(&mut session, db, me, folder, &mut report) {
+            if let Some(errors) = report["errors"].as_array_mut() {
+                errors.push(json!(format!("{}: {error}", folder.remote)));
+            }
+        }
+    }
+    // Las reglas pueden haber generado movimientos durante la descarga.
+    process_outbox(&mut session, db, me, &capabilities, &mut report)?;
     let _ = session.logout();
-    let done = store(db, me, &source, pending)?;
-    count += done["count"].as_u64().unwrap_or(0);
-    skipped += done["skipped"].as_u64().unwrap_or(0);
-    Ok(json!({"count":count,"skipped":skipped}))
+    Ok(report)
 }
 
 fn store(db: &Connection, me: &str, source: &str, pending: Batch) -> Result<Value> {
@@ -207,13 +841,14 @@ fn store(db: &Connection, me: &str, source: &str, pending: Batch) -> Result<Valu
 }
 
 pub fn sync(db: &Connection, me: &str) -> Result<Value> {
-    ensure!(enabled(&me), "IMAP no está configurado para este buzón.");
+    ensure!(enabled(me), "IMAP no está configurado para este buzón.");
     let _guard = SYNC
         .try_lock()
-        .map_err(|_| anyhow!("Ya hay una descarga IMAP en curso."))?;
+        .map_err(|_| anyhow!("Ya hay una sincronización IMAP en curso."))?;
     schema(db)?;
-    download(db, me)
-        .map_err(|_| anyhow!("Error IMAP. Comprueba conexión, servidor, puerto y credenciales."))
+    download(db, me).map_err(|error| {
+        anyhow!("Error IMAP: {error}. Comprueba conexión, servidor y credenciales.")
+    })
 }
 
 #[test]
@@ -366,7 +1001,7 @@ fn restore_mime(
         "UID desconocido"
     );
     let rich = msg.html.is_some();
-    crate::mail::save_mime(&tx, mid, msg.html, Some((source, uid)))?;
+    crate::mail::save_mime(&tx, mid, msg.html, Some((source, uid)), Some(raw))?;
     tx.commit()?;
     Ok(rich)
 }

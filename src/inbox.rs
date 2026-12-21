@@ -4,15 +4,24 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eframe::egui::{self, Button, Color32 as Color, RichText as Text, ScrollArea, TextEdit, Ui};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const BLUE: Color = Color::from_rgb(36, 92, 229);
-const FOLDERS: [(&str, &str); 6] = [
+const FOLDERS: [(&str, &str); 9] = [
     ("inbox", "Recibidos"),
     ("star", "Destacados"),
     ("sent", "Enviados"),
     ("draft", "Borradores"),
     ("archive", "Archivados"),
+    ("spam", "Spam"),
+    ("snoozed", "Pospuestos"),
+    ("scheduled", "Programados"),
     ("trash", "Papelera"),
 ];
 fn s(v: &Value) -> &str {
@@ -181,6 +190,7 @@ fn message_matches(
     m: &Value,
     folder: usize,
     label: &str,
+    custom: &str,
     unread_only: bool,
     query: &Query,
     filter: &MailFilter,
@@ -188,9 +198,9 @@ fn message_matches(
 ) -> bool {
     let in_view = if filter.everywhere {
         // En todas las carpetas, pero la papelera solo se busca desde ella.
-        folder == 5 || m["folder"] != "trash"
+        FOLDERS[folder].0 == "trash" || m["folder"] != "trash"
     } else {
-        belongs(m, folder, label)
+        belongs_custom(m, folder, label, custom)
     };
     if !in_view
         || (unread_only && m["unread"] != true)
@@ -262,7 +272,10 @@ fn sort_messages(rows: &mut [&Value], sort: usize) {
         _ => rows.sort_by(|a, b| s(&b["date"]).cmp(s(&a["date"]))),
     }
 }
-fn folder_name(key: &str) -> &'static str {
+fn folder_name(key: &str) -> &str {
+    if let Some(custom) = key.strip_prefix("custom:") {
+        return custom;
+    }
     FOLDERS
         .iter()
         .find(|(k, _)| *k == key)
@@ -282,52 +295,251 @@ fn file(path: &Path, max: u64) -> Result<Value> {
 #[derive(Default)]
 struct Draft {
     current: Option<i64>,
+    owner: String,
     to: String,
+    cc: String,
+    bcc: String,
     subject: String,
     body: String,
     files: Vec<Value>,
+    in_reply_to: String,
+    refs: String,
+    preview: bool,
+    schedule_text: String,
+    selection: Option<(usize, usize)>,
+    dirty_since: Option<Instant>,
+    last_saved: Option<Instant>,
 }
+
+fn email_of(raw: &str) -> String {
+    crate::mail::addresses(raw)
+        .first()
+        .map(|(_, email)| email.clone())
+        .unwrap_or_else(|| raw.trim().to_ascii_lowercase())
+}
+
+fn join_addresses(values: impl IntoIterator<Item = String>, exclude: &str) -> String {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for value in values {
+        for (_, email) in crate::mail::addresses(&value) {
+            if email != exclude && seen.insert(email.clone()) {
+                out.push(email);
+            }
+        }
+    }
+    out.join(", ")
+}
+
 impl Draft {
+    fn new(data: &Value) -> Self {
+        let owner = if data["me"] == "*" {
+            arr(&data["accounts"])
+                .first()
+                .map(|value| s(value).to_owned())
+                .unwrap_or_default()
+        } else {
+            s(&data["me"]).to_owned()
+        };
+        let signature = s(&data["settings"]["signature"]);
+        Self {
+            owner,
+            body: if signature.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n-- \n{signature}")
+            },
+            ..Default::default()
+        }
+    }
+
     fn edit(m: &Value) -> Self {
         Self {
             current: Some(id(m)),
+            owner: s(&m["owner"]).into(),
             to: s(&m["to"]).into(),
+            cc: s(&m["cc"]).into(),
+            bcc: s(&m["bcc"]).into(),
             subject: s(&m["subject"]).into(),
             body: s(&m["body"]).into(),
             files: arr(&m["attachments"]).to_vec(),
+            in_reply_to: s(&m["in_reply_to"]).into(),
+            refs: s(&m["refs"]).into(),
+            schedule_text: s(&m["scheduled_at"]).into(),
+            ..Default::default()
         }
     }
-    fn reply(m: &Value, me: &str, forward: bool) -> Self {
+
+    fn reply(m: &Value, me: &str, mode: u8) -> Self {
+        // 0 responder · 1 responder a todos · 2 reenviar
         let sender = s(&m["sender"]);
-        let email = sender
-            .split_once('<')
-            .and_then(|(_, v)| v.split_once('>'))
-            .map(|(v, _)| v)
-            .unwrap_or(sender);
-        let to = if forward {
-            ""
-        } else if sender == me {
-            s(&m["to"])
+        let reply_target = if s(&m["reply_to"]).is_empty() {
+            sender
         } else {
-            email
+            s(&m["reply_to"])
         };
+        let owner = s(&m["owner"]);
+        let owner = if owner.is_empty() { me } else { owner };
+        let (to, cc) = match mode {
+            2 => (String::new(), String::new()),
+            1 => (
+                email_of(reply_target),
+                join_addresses(
+                    [s(&m["to"]).to_owned(), s(&m["cc"]).to_owned()],
+                    owner,
+                ),
+            ),
+            _ => {
+                if email_of(sender) == owner {
+                    (s(&m["to"]).to_owned(), String::new())
+                } else {
+                    (email_of(reply_target), String::new())
+                }
+            }
+        };
+        let prefix = if mode == 2 { "Fwd" } else { "Re" };
+        let subject = if subject(m)
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}:", prefix.to_ascii_lowercase()))
+        {
+            subject(m).to_owned()
+        } else {
+            format!("{prefix}: {}", subject(m))
+        };
+        let refs = [s(&m["refs"]), s(&m["message_id"])]
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         Self {
-            current: None,
-            to: to.into(),
-            subject: format!("{}: {}", if forward { "Fwd" } else { "Re" }, subject(m)),
+            owner: owner.to_owned(),
+            to,
+            cc,
+            subject,
             body: format!(
                 "\n\nEl {}, {} escribió:\n> {}",
                 stamp(&m["date"], true),
                 sender,
                 s(&m["body"]).replace('\n', "\n> ")
             ),
-            files: if forward {
+            files: if mode == 2 {
                 arr(&m["attachments"]).to_vec()
             } else {
                 vec![]
             },
+            in_reply_to: if mode == 2 {
+                String::new()
+            } else {
+                s(&m["message_id"]).into()
+            },
+            refs: if mode == 2 { String::new() } else { refs },
+            ..Default::default()
         }
     }
+
+    fn payload(&self) -> Value {
+        json!({
+            "id":self.current,"owner":self.owner,"to":self.to,"cc":self.cc,"bcc":self.bcc,
+            "subject":self.subject,"body":self.body,"attachments":self.files,
+            "in_reply_to":self.in_reply_to,"refs":self.refs
+        })
+    }
+
+    fn mark_dirty(&mut self) {
+        if self.dirty_since.is_none() {
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn wrap_selection(&mut self, open: &str, close: &str) {
+        let chars: Vec<char> = self.body.chars().collect();
+        let (start, end) = self
+            .selection
+            .filter(|(start, end)| start <= end && *end <= chars.len())
+            .unwrap_or((chars.len(), chars.len()));
+        let selected: String = chars[start..end].iter().collect();
+        let replacement = if selected.is_empty() {
+            format!("{open}texto{close}")
+        } else {
+            format!("{open}{selected}{close}")
+        };
+        self.body = format!(
+            "{}{}{}",
+            chars[..start].iter().collect::<String>(),
+            replacement,
+            chars[end..].iter().collect::<String>()
+        );
+        self.mark_dirty();
+    }
+
+    fn recipient_field(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        which: u8,
+        data: &Value,
+    ) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let value = match which {
+                0 => &mut self.to,
+                1 => &mut self.cc,
+                _ => &mut self.bcc,
+            };
+            let response = ui.add(
+                TextEdit::singleline(value)
+                    .hint_text("Direcciones separadas por comas")
+                    .desired_width((ui.available_width() - 8.).max(60.)),
+            );
+            changed = response.changed();
+            if response.has_focus() {
+                let token = value
+                    .rsplit([',', ';'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if token.len() >= 2 {
+                    let suggestions: Vec<_> = arr(&data["contacts"])
+                        .iter()
+                        .filter(|contact| {
+                            s(&contact["email"]).contains(&token)
+                                || s(&contact["name"]).to_ascii_lowercase().contains(&token)
+                        })
+                        .take(6)
+                        .cloned()
+                        .collect();
+                    if !suggestions.is_empty() {
+                        ui.menu_button("Contactos", |ui| {
+                            for contact in suggestions {
+                                let label = if s(&contact["name"]).is_empty() {
+                                    s(&contact["email"]).to_owned()
+                                } else {
+                                    format!(
+                                        "{} <{}>",
+                                        s(&contact["name"]),
+                                        s(&contact["email"])
+                                    )
+                                };
+                                if ui.button(label).clicked() {
+                                    let prefix = value
+                                        .rsplit_once([',', ';'])
+                                        .map(|(head, _)| format!("{head}, "))
+                                        .unwrap_or_default();
+                                    *value = format!("{prefix}{}", s(&contact["email"]));
+                                    changed = true;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        changed
+    }
+
     fn render(&mut self, ui: &mut Ui, data: &Value, notice: &mut String) -> Command {
         let mut cmd = Command::None;
         ui.horizontal_wrapped(|ui| {
@@ -336,59 +548,126 @@ impl Draft {
             } else {
                 "Nuevo mensaje"
             });
-            ui.label(
-                Text::new(format!(
-                    "De {}  ·  {}",
-                    s(&data["me"]),
-                    if data["smtp"] == true {
-                        "SMTP activo"
-                    } else {
-                        "Solo correo @local"
+            ui.label(Text::new("De").color(look::muted()));
+            egui::ComboBox::from_id_salt("cuenta_redaccion")
+                .width(230.)
+                .selected_text(&self.owner)
+                .show_ui(ui, |ui| {
+                    for account in arr(&data["accounts"]) {
+                        ui.selectable_value(&mut self.owner, s(account).to_owned(), s(account));
                     }
-                ))
+                });
+            ui.label(
+                Text::new(if data["smtp"] == true {
+                    "SMTP activo"
+                } else {
+                    "Solo correo @local"
+                })
                 .color(look::muted()),
             );
+            if self.dirty_since.is_some() {
+                ui.label(Text::new("Autoguardando…").small().color(look::muted()));
+            } else if self.current.is_some() {
+                ui.label(Text::new("Borrador guardado").small().color(look::muted()));
+            }
         });
-        ui.add_space(12.);
-        ui.horizontal(|ui| {
-            ui.label("Para");
-            ui.add(
-                TextEdit::singleline(&mut self.to)
-                    .hint_text("Direcciones separadas por comas")
-                    .desired_width((ui.available_width() - 105.).max(60.)),
-            );
-            ui.menu_button("Buzones", |ui| {
-                for a in arr(&data["accounts"]) {
-                    if ui.button(s(a)).clicked() {
-                        if !self.to.is_empty() {
-                            self.to.push_str(", ")
+        ui.add_space(8.);
+        if self.recipient_field(ui, "Para", 0, data) {
+            self.mark_dirty();
+        }
+        if self.recipient_field(ui, "CC", 1, data) {
+            self.mark_dirty();
+        }
+        if self.recipient_field(ui, "CCO", 2, data) {
+            self.mark_dirty();
+        }
+        if ui
+            .add(
+                TextEdit::singleline(&mut self.subject)
+                    .hint_text("Asunto")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            self.mark_dirty();
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, open, close) in [
+                ("N", "<b>", "</b>"),
+                ("K", "<i>", "</i>"),
+                ("S", "<u>", "</u>"),
+                ("• Lista", "<ul><li>", "</li></ul>"),
+                ("1. Lista", "<ol><li>", "</li></ol>"),
+                ("Cita", "<blockquote>", "</blockquote>"),
+                ("Código", "<code>", "</code>"),
+            ] {
+                if ui.button(label).clicked() {
+                    self.wrap_selection(open, close);
+                }
+            }
+            if ui.button("Enlace").clicked() {
+                self.wrap_selection("<a href=\"https://\">", "</a>");
+            }
+            ui.separator();
+            ui.menu_button("Plantilla", |ui| {
+                let templates = arr(&data["templates"]);
+                if templates.is_empty() {
+                    ui.label("Sin plantillas. Créalas en Ajustes de correo.");
+                }
+                for template in templates {
+                    if ui.button(s(&template["name"])).clicked() {
+                        if self.subject.is_empty() {
+                            self.subject = s(&template["subject"]).into();
                         }
-                        self.to.push_str(s(a));
+                        self.body = format!("{}\n{}", s(&template["body"]), self.body);
+                        self.mark_dirty();
                         ui.close_menu();
                     }
                 }
             });
+            if ui.button("Firma").clicked() {
+                let signature = s(&data["settings"]["signature"]);
+                if signature.is_empty() {
+                    *notice = "Define tu firma en Ajustes de correo.".into();
+                } else if !self.body.contains(signature) {
+                    self.body.push_str(&format!("\n\n-- \n{signature}"));
+                    self.mark_dirty();
+                }
+            }
+            ui.checkbox(&mut self.preview, "Vista previa");
         });
-        ui.add(
-            TextEdit::singleline(&mut self.subject)
-                .hint_text("Asunto")
-                .desired_width(f32::INFINITY),
-        );
-        let height = (ui.available_height() - 138.).max(85.);
-        ScrollArea::vertical()
-            .id_salt("texto_mensaje")
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_sized(
-                    [ui.available_width(), height],
-                    TextEdit::multiline(&mut self.body)
+        let height = (ui.available_height() - 190.).max(90.);
+        if self.preview {
+            ScrollArea::vertical()
+                .id_salt("vista_previa_correo")
+                .max_height(height)
+                .show(ui, |ui| {
+                    crate::mailview::show(
+                        ui,
+                        &crate::mail::rich_html(&self.body, ""),
+                    );
+                });
+        } else {
+            ScrollArea::vertical()
+                .id_salt("texto_mensaje")
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let output = egui::TextEdit::multiline(&mut self.body)
                         .hint_text("Escribe tu mensaje…")
                         .font(egui::TextStyle::Body)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        ui.add_space(8.);
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
+                    if output.response.changed() {
+                        self.mark_dirty();
+                    }
+                    if let Some(range) = output.cursor_range {
+                        let range = range.as_sorted_char_range();
+                        self.selection = Some((range.start, range.end));
+                    }
+                });
+        }
+        ui.add_space(6.);
         let mut remove = None;
         ScrollArea::vertical()
             .id_salt("adjuntos")
@@ -408,11 +687,69 @@ impl Draft {
             });
         if let Some(idx) = remove {
             self.files.remove(idx);
+            self.mark_dirty();
         }
         ui.horizontal_wrapped(|ui| {
             if action(ui, "Enviar", 100.) {
                 cmd = Command::Submit(false)
             }
+            ui.menu_button("Enviar más tarde", |ui| {
+                for (label, hours) in [
+                    ("En 1 hora", 1),
+                    ("Esta tarde (18:00)", -18),
+                    ("Mañana (9:00)", -9),
+                    ("En 1 semana", 24 * 7),
+                ] {
+                    if ui.button(label).clicked() {
+                        let when = if hours > 0 {
+                            chrono::Utc::now() + chrono::Duration::hours(hours)
+                        } else {
+                            let hour = (-hours) as u32;
+                            let today = chrono::Local::now().date_naive();
+                            let mut date = today;
+                            let mut candidate = date
+                                .and_hms_opt(hour, 0, 0)
+                                .unwrap()
+                                .and_local_timezone(chrono::Local)
+                                .unwrap();
+                            if candidate <= chrono::Local::now() {
+                                date += chrono::Duration::days(1);
+                                candidate = date
+                                    .and_hms_opt(hour, 0, 0)
+                                    .unwrap()
+                                    .and_local_timezone(chrono::Local)
+                                    .unwrap();
+                            }
+                            candidate.with_timezone(&chrono::Utc)
+                        };
+                        cmd = Command::Schedule(when.to_rfc3339());
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                ui.label("Fecha y hora (AAAA-MM-DD HH:MM)");
+                ui.add(TextEdit::singleline(&mut self.schedule_text).desired_width(180.));
+                if ui.button("Programar").clicked() {
+                    match chrono::NaiveDateTime::parse_from_str(
+                        self.schedule_text.trim(),
+                        "%Y-%m-%d %H:%M",
+                    ) {
+                        Ok(local) => {
+                            let when = local
+                                .and_local_timezone(chrono::Local)
+                                .single()
+                                .map(|value| value.with_timezone(&chrono::Utc));
+                            if let Some(when) = when {
+                                cmd = Command::Schedule(when.to_rfc3339());
+                            } else {
+                                *notice = "Esa hora local es ambigua o no existe.".into();
+                            }
+                        }
+                        Err(_) => *notice = "Usa el formato AAAA-MM-DD HH:MM.".into(),
+                    }
+                    ui.close_menu();
+                }
+            });
             if ui.button("Adjuntar").clicked() {
                 if let Some(paths) = rfd::FileDialog::new().pick_files() {
                     let mut size = self
@@ -428,7 +765,8 @@ impl Draft {
                                     *notice = "El total supera 25 MiB.".into();
                                     break;
                                 }
-                                self.files.push(f)
+                                self.files.push(f);
+                                self.mark_dirty();
                             }
                             Err(e) => {
                                 *notice = e.to_string();
@@ -447,10 +785,16 @@ impl Draft {
                     ui.close_menu()
                 }
             });
+            ui.label(
+                Text::new("Ctrl+Enter envía · el borrador se autoguardada")
+                    .small()
+                    .color(look::muted()),
+            );
         });
         cmd
     }
 }
+
 #[derive(Default)]
 enum Command {
     #[default]
@@ -462,15 +806,45 @@ enum Command {
     Update(Value),
     Open(i64),
     Download(i64),
+    Preview(i64),
+    Export(i64),
     Submit(bool),
+    Schedule(String),
     Discard,
+    Api(String, Value),
+    Compose,
 }
+
+#[derive(Default)]
+struct MailForms {
+    display_name: String,
+    signature: String,
+    reply_to: String,
+    rule_name: String,
+    rule_field: String,
+    rule_operator: String,
+    rule_pattern: String,
+    rule_action: String,
+    rule_value: String,
+    template_name: String,
+    template_subject: String,
+    template_body: String,
+    contact_name: String,
+    contact_email: String,
+    trusted_sender: String,
+    folder_name: String,
+    search_name: String,
+    search_query: String,
+    loaded: bool,
+}
+
 #[derive(Default)]
 pub struct Inbox {
     pub sync_status: std::collections::BTreeMap<String, String>,
     pub force_sync: Option<String>,
     data: Option<Arc<Value>>,
     folder: usize,
+    custom_folder: String,
     label: String,
     opened: Option<i64>,
     checked: BTreeSet<i64>,
@@ -483,6 +857,22 @@ pub struct Inbox {
     mime: Option<Option<String>>,
     plain: bool,
     recovery: Option<(i64, std::sync::mpsc::Receiver<Option<bool>>)>,
+    settings_open: bool,
+    forms: MailForms,
+    expanded_threads: HashSet<String>,
+    cursor_id: Option<i64>,
+    visible_ids: Vec<i64>,
+    preview: Option<Value>,
+    undo_send: Option<(i64, Instant)>,
+    pub compose_request: bool,
+    pub focus_search_request: bool,
+    pub unread_total: usize,
+    pub notifications_enabled: bool,
+    pub tray_enabled: bool,
+    pub close_to_tray: bool,
+    pub settings_loaded: bool,
+    unified_applied: bool,
+    pending_account_switch: bool,
 }
 impl Inbox {
     pub fn invalidate(&mut self) {
@@ -493,54 +883,123 @@ impl Inbox {
         self.mime = None;
         self.checked.clear();
     }
+    fn owner_of(&self, id: i64) -> String {
+        self.data
+            .as_ref()
+            .and_then(|data| {
+                arr(&data["messages"])
+                    .iter()
+                    .find(|message| self::id(message) == id)
+                    .map(|message| s(&message["owner"]).to_owned())
+            })
+            .unwrap_or_default()
+    }
+
     fn run(&mut self, db: &Connection, cmd: Command, notice: &mut String) -> Result<()> {
         let post = |path: &str, obj: Value| crate::api(db, path, Some(obj));
         match cmd {
             Command::None => return Ok(()),
             Command::Reload => {}
+            Command::Compose => {
+                if let Some(data) = self.data.clone() {
+                    self.draft = Some(Draft::new(&data));
+                }
+                return Ok(());
+            }
             Command::Account(me) => {
                 post("/api/account", json!({"me":me}))?;
-
                 self.folder = 0;
+                self.custom_folder.clear();
                 self.label.clear();
                 self.unread = false;
                 self.filter = MailFilter::default();
+                self.forms.loaded = false;
                 self.reset();
             }
             Command::Update(mut fields) => {
-                if !fields["ids"].is_array() {
+                if !fields["ids"].is_array() && fields["empty_trash"] != true {
                     fields["ids"] = if let Some(i) = self.opened {
                         json!([i])
-                    } else {
+                    } else if !self.checked.is_empty() {
                         json!(self.checked)
+                    } else if let Some(i) = self.cursor_id {
+                        json!([i])
+                    } else {
+                        json!([])
                     };
                 }
                 post("/api/update", fields.clone())?;
-                if !fields["starred"].is_boolean() {
+                self.force_sync = Some(
+                    self.data
+                        .as_ref()
+                        .map(|data| s(&data["me"]).to_owned())
+                        .unwrap_or_default(),
+                );
+                if !fields["starred"].is_boolean() && !fields["unread"].is_boolean() {
                     self.reset();
                     self.new_label.clear();
                 }
             }
             Command::Open(i) => {
                 post("/api/update", json!({"ids":[i],"unread":false}))?;
-                let me = self.data.as_ref().map(|d| s(&d["me"])).unwrap_or_default();
-                self.mime = crate::mail::read_mime(db, me, i)?;
+                let owner = self.owner_of(i);
+                self.mime = crate::mail::read_mime(db, &owner, i)?;
                 self.plain = false;
                 self.opened = Some(i);
+                self.cursor_id = Some(i);
                 self.checked.clear();
+                self.force_sync = Some(owner);
             }
             Command::Submit(save) => {
-                let Some(d) = &self.draft else { return Ok(()) };
-                post(
-                    if save { "/api/draft" } else { "/api/send" },
-                    json!({"id":d.current,"to":d.to,"subject":d.subject,"body":d.body,"attachments":d.files}),
-                )?;
-                *notice = if save {
-                    "Borrador guardado"
-                } else {
-                    "Mensaje enviado"
+                let Some(draft) = &self.draft else {
+                    return Ok(());
+                };
+                let mut payload = draft.payload();
+                let undo = self
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["settings"]["undo_seconds"].as_i64())
+                    .unwrap_or(10);
+                if !save && undo > 0 {
+                    payload["delay_seconds"] = json!(undo);
                 }
-                .into();
+                let result = post(
+                    if save { "/api/draft" } else { "/api/send" },
+                    payload,
+                )?;
+                if save {
+                    *notice = "Borrador guardado".into();
+                    if let Some(draft) = &mut self.draft {
+                        draft.current = result["id"].as_i64();
+                        draft.dirty_since = None;
+                        draft.last_saved = Some(Instant::now());
+                    }
+                } else if result["scheduled"] == true {
+                    let id = result["id"].as_i64().unwrap_or_default();
+                    self.undo_send = Some((id, Instant::now() + Duration::from_secs(undo as u64)));
+                    *notice = format!("Enviando en {undo} s. Puedes deshacerlo abajo.");
+                    self.draft = None;
+                    self.reset();
+                } else {
+                    *notice = "Mensaje enviado".into();
+                    self.draft = None;
+                    self.reset();
+                }
+                self.force_sync = Some(
+                    self.data
+                        .as_ref()
+                        .map(|data| s(&data["me"]).to_owned())
+                        .unwrap_or_default(),
+                );
+            }
+            Command::Schedule(when) => {
+                let Some(draft) = &self.draft else {
+                    return Ok(());
+                };
+                let mut payload = draft.payload();
+                payload["scheduled_at"] = json!(when);
+                post("/api/send", payload)?;
+                *notice = "Mensaje programado".into();
                 self.draft = None;
                 self.reset();
             }
@@ -564,6 +1023,32 @@ impl Inbox {
                 }
                 return Ok(());
             }
+            Command::Preview(i) => {
+                self.preview = Some(crate::api(
+                    db,
+                    &format!("/api/attachment-preview/{i}"),
+                    None,
+                )?);
+                return Ok(());
+            }
+            Command::Export(i) => {
+                let f = crate::api(db, &format!("/api/message-eml/{i}"), None)?;
+                let name = s(&f["name"])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("correo.eml")
+                    .to_owned();
+                if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() {
+                    fs::write(path, STANDARD.decode(s(&f["data"]))?)?;
+                    *notice = "Correo exportado en formato EML".into();
+                }
+                return Ok(());
+            }
+            Command::Api(path, payload) => {
+                post(&path, payload)?;
+                self.forms.loaded = false;
+                *notice = "Ajustes de correo guardados".into();
+            }
             Command::Import => {
                 let Some(path) = rfd::FileDialog::new()
                     .add_filter("Correo", &["eml", "mbox"])
@@ -575,6 +1060,7 @@ impl Inbox {
                 let r = post("/api/import", file(&path, 64 << 20)?)?;
                 *notice = format!("Mensajes importados: {}", r["count"]);
                 self.folder = 0;
+                self.custom_folder.clear();
                 self.label.clear();
                 self.unread = false;
                 self.filter = MailFilter::default();
@@ -593,21 +1079,61 @@ impl Inbox {
     fn sidebar(&mut self, ui: &mut Ui, data: &Value, labels: &BTreeSet<&str>, cmd: &mut Command) {
         let msgs = arr(&data["messages"]);
         if action(ui, "+  Redactar", ui.available_width()) {
-            self.draft = Some(Draft::default());
+            self.draft = Some(Draft::new(data));
         }
         ui.add_space(12.);
         for (i, (key, name)) in FOLDERS.iter().enumerate() {
             let count = msgs
                 .iter()
-                .filter(|m| belongs(m, i, "") && (*key == "draft" || m["unread"] == true))
+                .filter(|m| {
+                    belongs(m, i, "")
+                        && (matches!(*key, "draft" | "scheduled" | "snoozed")
+                            || m["unread"] == true)
+                })
                 .count();
-            let active = self.folder == i && self.label.is_empty();
-            if side_entry(ui, name, active, look::ink(), Some((i, count))) {
+            let active = self.folder == i && self.label.is_empty() && self.custom_folder.is_empty();
+            if side_entry(ui, name, active, look::ink(), Some((i.min(5), count))) {
                 self.folder = i;
+                self.custom_folder.clear();
                 self.label.clear();
                 self.unread = false;
                 self.filter.everywhere = false;
                 self.reset();
+            }
+        }
+        let custom: Vec<_> = arr(&data["folders"])
+            .iter()
+            .filter(|folder| s(&folder["local"]).starts_with("custom:"))
+            .cloned()
+            .collect();
+        if !custom.is_empty() {
+            ui.add_space(12.);
+            ui.separator();
+            ui.label(
+                Text::new("CARPETAS DEL SERVIDOR")
+                    .size(11.)
+                    .strong()
+                    .color(look::muted()),
+            );
+            for folder in custom {
+                let local = s(&folder["local"]).to_owned();
+                let count = msgs
+                    .iter()
+                    .filter(|m| s(&m["folder"]) == local && m["unread"] == true)
+                    .count();
+                if side_entry(
+                    ui,
+                    folder_name(&local),
+                    self.custom_folder == local,
+                    look::ink(),
+                    Some((4, count)),
+                ) {
+                    self.custom_folder = local;
+                    self.label.clear();
+                    self.unread = false;
+                    self.filter.everywhere = false;
+                    self.reset();
+                }
             }
         }
         ui.add_space(14.);
@@ -623,22 +1149,56 @@ impl Inbox {
         for &label in labels {
             if side_entry(ui, label, self.label == label, tag_color(label), None) {
                 self.label = label.into();
+                self.custom_folder.clear();
                 self.unread = false;
                 self.filter.everywhere = false;
                 self.reset();
             }
         }
+        let saved = arr(&data["saved_searches"]);
+        if !saved.is_empty() {
+            ui.add_space(12.);
+            ui.separator();
+            ui.label(
+                Text::new("BÚSQUEDAS GUARDADAS")
+                    .size(11.)
+                    .strong()
+                    .color(look::muted()),
+            );
+            for search in saved {
+                if ui.button(s(&search["name"])).clicked() {
+                    self.query = s(&search["query"]).to_ascii_lowercase();
+                    self.filter.everywhere = true;
+                    self.reset();
+                }
+            }
+        }
         ui.add_space(12.);
         ui.separator();
+        if ui.button("Ajustes de correo").clicked() {
+            self.settings_open = true;
+            self.forms.loaded = false;
+        }
         if ui.button("Importar EML o MBOX").clicked() {
             *cmd = Command::Import
         }
         ui.add_space(10.);
         ui.label(Text::new("CUENTA").size(11.).strong().color(look::muted()));
+        let selected = if data["me"] == "*" {
+            "Todas las cuentas"
+        } else {
+            s(&data["me"])
+        };
         egui::ComboBox::from_id_salt("perfil_correo")
             .width(ui.available_width())
-            .selected_text(s(&data["me"]))
+            .selected_text(selected)
             .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(data["me"] == "*", "Todas las cuentas")
+                    .clicked()
+                {
+                    *cmd = Command::Account("*".into());
+                }
                 for account in arr(&data["accounts"]) {
                     if ui
                         .selectable_label(account == &data["me"], s(account))
@@ -649,11 +1209,18 @@ impl Inbox {
                 }
             });
         if data["imap"] == true {
-            let info = self
-                .sync_status
-                .get(s(&data["me"]))
-                .map(|s| s.as_str())
-                .unwrap_or("Preparando IMAP…");
+            let info = if data["me"] == "*" {
+                self.sync_status
+                    .values()
+                    .next()
+                    .map(String::as_str)
+                    .unwrap_or("Sincronizando cuentas…")
+            } else {
+                self.sync_status
+                    .get(s(&data["me"]))
+                    .map(String::as_str)
+                    .unwrap_or("Preparando IMAP…")
+            };
             ui.horizontal_wrapped(|ui| {
                 if info.starts_with("Sincronizando") {
                     ui.add(egui::Spinner::new().size(13.));
@@ -667,14 +1234,25 @@ impl Inbox {
                             look::muted()
                         }),
                 )
-                .on_hover_text("Revisión automática cada 2 minutos");
+                .on_hover_text("Carpetas, banderas y cambios se sincronizan cada 2 minutos");
             });
+        }
+        if data["outbox_pending"].as_i64().unwrap_or_default() > 0 {
+            ui.label(
+                Text::new(format!(
+                    "{} cambios pendientes de subir",
+                    data["outbox_pending"]
+                ))
+                .small()
+                .color(look::muted()),
+            );
         }
         if ui.button("+ Añadir correo").clicked() {
             self.setup_request = Some(String::new());
         }
         let email = s(&data["me"]);
-        if !email.ends_with("@local")
+        if email != "*"
+            && !email.ends_with("@local")
             && data["imap"] != true
             && ui.button("Conectar cuenta").clicked()
         {
@@ -684,15 +1262,19 @@ impl Inbox {
     fn toolbar(
         &mut self,
         ui: &mut Ui,
+        data: &Value,
         labels: &BTreeSet<&str>,
         mark_read: bool,
         cmd: &mut Command,
     ) {
-        if ui.button("Archivar").clicked() {
+        if ui.button("Archivar").on_hover_text("E").clicked() {
             *cmd = Command::Update(json!({"folder":"archive"}))
         }
         if ui.button("A Recibidos").clicked() {
             *cmd = Command::Update(json!({"folder":"inbox"}))
+        }
+        if ui.button("Spam").clicked() {
+            *cmd = Command::Update(json!({"folder":"spam"}))
         }
         if ui
             .button(if mark_read {
@@ -700,10 +1282,57 @@ impl Inbox {
             } else {
                 "Marcar sin leer"
             })
+            .on_hover_text("U")
             .clicked()
         {
             *cmd = Command::Update(json!({"unread":!mark_read}))
         }
+        ui.menu_button("Posponer", |ui| {
+            for (label, hours) in [
+                ("1 hora", 1),
+                ("Esta tarde", 6),
+                ("Mañana", 24),
+                ("La semana que viene", 24 * 7),
+            ] {
+                if ui.button(label).clicked() {
+                    *cmd = Command::Update(json!({
+                        "folder":"snoozed",
+                        "snoozed_until":(chrono::Utc::now()+chrono::Duration::hours(hours)).to_rfc3339()
+                    }));
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button("Recordarme", |ui| {
+            ui.label("Si no hay respuesta en…");
+            for (label, days) in [("1 día", 1), ("3 días", 3), ("1 semana", 7)] {
+                if ui.button(label).clicked() {
+                    *cmd = Command::Update(json!({
+                        "reminder_at":(chrono::Utc::now()+chrono::Duration::days(days)).to_rfc3339()
+                    }));
+                    ui.close_menu();
+                }
+            }
+            if ui.button("Quitar recordatorio").clicked() {
+                *cmd = Command::Update(json!({"reminder_at":""}));
+                ui.close_menu();
+            }
+        });
+        ui.menu_button("Mover a", |ui| {
+            for (key, name) in FOLDERS {
+                if key != "star" && ui.button(name).clicked() {
+                    *cmd = Command::Update(json!({"folder":key}));
+                    ui.close_menu();
+                }
+            }
+            for folder in arr(&data["folders"]) {
+                let local = s(&folder["local"]);
+                if local.starts_with("custom:") && ui.button(folder_name(local)).clicked() {
+                    *cmd = Command::Update(json!({"folder":local}));
+                    ui.close_menu();
+                }
+            }
+        });
         ui.menu_button("Etiqueta", |ui| {
             for label in labels {
                 if ui.button(*label).clicked() {
@@ -733,7 +1362,20 @@ impl Inbox {
                 ui.close_menu();
             }
         });
-        if ui.button("Papelera").clicked() {
+        if FOLDERS[self.folder].0 == "trash" && self.custom_folder.is_empty() {
+            ui.menu_button("Eliminar para siempre", |ui| {
+                if ui.button("Confirmar eliminación").clicked() {
+                    *cmd = Command::Update(json!({"permanent_delete":true}));
+                    ui.close_menu();
+                }
+            });
+            if ui.button("Vaciar papelera").clicked() {
+                *cmd = Command::Update(json!({
+                    "empty_trash":true,
+                    "owner":if data["me"]=="*" { arr(&data["accounts"]).first().map(|v|s(v)).unwrap_or_default() } else { s(&data["me"]) }
+                }));
+            }
+        } else if ui.button("Papelera").on_hover_text("Supr").clicked() {
             *cmd = Command::Update(json!({"folder":"trash"}))
         }
     }
@@ -741,6 +1383,7 @@ impl Inbox {
         &mut self,
         db: &Connection,
         ui: &mut Ui,
+        data: &Value,
         m: &Value,
         me: &str,
         labels: &BTreeSet<&str>,
@@ -756,11 +1399,15 @@ impl Inbox {
                 } else {
                     "Destacar"
                 })
+                .on_hover_text("S")
                 .clicked()
             {
                 *cmd = Command::Update(json!({"ids":[id(m)],"starred":m["starred"]!=true}))
             }
-            self.toolbar(ui, labels, m["unread"] == true, cmd);
+            self.toolbar(ui, data, labels, m["unread"] == true, cmd);
+            if ui.button("Exportar EML").clicked() {
+                *cmd = Command::Export(id(m));
+            }
         });
         ui.separator();
         ScrollArea::vertical()
@@ -778,55 +1425,169 @@ impl Inbox {
                     ))
                     .color(look::muted()),
                 );
+                if !s(&m["cc"]).is_empty() {
+                    ui.label(Text::new(format!("CC {}", s(&m["cc"]))).color(look::muted()));
+                }
+                if !s(&m["reply_to"]).is_empty() {
+                    ui.label(
+                        Text::new(format!("Responder a {}", s(&m["reply_to"])))
+                            .color(look::muted()),
+                    );
+                }
+                if data["me"] == "*" {
+                    ui.label(
+                        Text::new(format!("Cuenta {}", s(&m["owner"])))
+                            .small()
+                            .color(look::muted()),
+                    );
+                }
+                let warnings = arr(&m["warnings"]);
+                if !warnings.is_empty() {
+                    ui.add_space(8.);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.strong("Revisa este correo");
+                        for warning in warnings {
+                            ui.label(format!("• {}", s(warning)));
+                        }
+                        ui.label(
+                            Text::new(
+                                "Brisa no ejecuta adjuntos ni abre enlaces sin tu confirmación.",
+                            )
+                            .small()
+                            .color(look::muted()),
+                        );
+                    });
+                }
+                if !s(&m["authentication"]).is_empty() {
+                    ui.label(
+                        Text::new(format!(
+                            "Autenticación del servidor: {}",
+                            s(&m["authentication"])
+                        ))
+                        .small()
+                        .color(look::muted()),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let sender_email = email_of(s(&m["sender"]));
+                    let trusted = arr(&data["trusted"]).iter().any(|value| {
+                        s(&value["sender"]) == sender_email
+                            && s(&value["owner"]) == s(&m["owner"])
+                            && value["load_images"] == true
+                    });
+                    if trusted {
+                        ui.label(
+                            Text::new("Remitente de confianza")
+                                .small()
+                                .color(look::muted()),
+                        );
+                        if ui.small_button("Quitar confianza").clicked() {
+                            *cmd = Command::Api(
+                                "/api/trusted".into(),
+                                json!({"owner":s(&m["owner"]),"sender":sender_email,"delete":true}),
+                            );
+                        }
+                    } else if ui.small_button("Confiar en este remitente").clicked() {
+                        *cmd = Command::Api(
+                            "/api/trusted".into(),
+                            json!({"owner":s(&m["owner"]),"sender":sender_email,"load_images":true}),
+                        );
+                    }
+                    if !s(&m["list_unsubscribe"]).is_empty() {
+                        ui.label(
+                            Text::new(format!(
+                                "Baja de la lista: {}",
+                                s(&m["list_unsubscribe"])
+                            ))
+                            .small()
+                            .color(look::muted()),
+                        );
+                    }
+                });
                 ui.add_space(10.);
-                if let Some(Some(html))=&self.mime {
-                    ui.horizontal(|ui|{
-                        ui.selectable_value(&mut self.plain,false,"Con formato");
-                        ui.selectable_value(&mut self.plain,true,"Texto plano");
+                let owner = if s(&m["owner"]).is_empty() {
+                    me
+                } else {
+                    s(&m["owner"])
+                };
+                if let Some(Some(html)) = &self.mime {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.plain, false, "Con formato");
+                        ui.selectable_value(&mut self.plain, true, "Texto plano");
                     });
                     ui.add_space(10.);
-                    if !self.plain {crate::mailview::show(ui,html);}
-                } else if self.mime.is_none() && crate::imap::enabled(me) && !matches!(s(&m["folder"]),"sent"|"draft") && m["label"]!="Importado" {
+                    if !self.plain {
+                        let trusted = arr(&data["trusted"]).iter().any(|value| {
+                            s(&value["sender"]) == email_of(s(&m["sender"]))
+                                && s(&value["owner"]) == s(&m["owner"])
+                                && value["load_images"] == true
+                        });
+                        crate::mailview::show_with_images(ui, html, trusted);
+                    }
+                } else if self.mime.is_none()
+                    && crate::imap::enabled(owner)
+                    && !matches!(s(&m["folder"]), "sent" | "draft" | "scheduled")
+                    && m["label"] != "Importado"
+                {
                     if self.recovery.is_some() {
                         ui.label("Buscando el original en el servidor…");
-                    } else if ui.button("Recuperar formato original").on_hover_text("Busca en INBOX el HTML de este mensaje antiguo. Se conserva el texto local.").clicked(){
-                        if let Some(path)=db.path(){
-                            let path=path.to_owned();
-                            let me=me.to_owned();
-                            let mid=id(m);
-                            let ctx=ui.ctx().clone();
-                            let (tx,rx)=std::sync::mpsc::channel();
-                            self.recovery=Some((mid,rx));
-                            std::thread::spawn(move||{
-                                let _=tx.send(crate::imap::recover(&path,&me,mid).ok());
+                    } else if ui
+                        .button("Recuperar formato original")
+                        .on_hover_text(
+                            "Busca en el servidor el HTML de este mensaje antiguo.",
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = db.path() {
+                            let path = path.to_owned();
+                            let owner = owner.to_owned();
+                            let mid = id(m);
+                            let ctx = ui.ctx().clone();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.recovery = Some((mid, rx));
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::imap::recover(&path, &owner, mid).ok());
                                 ctx.request_repaint();
                             });
                         }
                     }
                 }
-                if self.plain || self.mime.as_ref().and_then(Option::as_ref).is_none(){
-                    ui.add(egui::Label::new(Text::new(s(&m["body"])).size(16.)).wrap().selectable(true));
+                if self.plain || self.mime.as_ref().and_then(Option::as_ref).is_none() {
+                    ui.add(
+                        egui::Label::new(Text::new(s(&m["body"])).size(16.))
+                            .wrap()
+                            .selectable(true),
+                    );
                 }
                 ui.add_space(15.);
+                if !arr(&m["attachments"]).is_empty() {
+                    ui.strong("Adjuntos");
+                }
                 for f in arr(&m["attachments"]) {
-                    if ui
-                        .button(format!(
-                            "Guardar {} ({} KB)",
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "{} ({} KB)",
                             s(&f["name"]),
                             f["size"].as_u64().unwrap_or(0).div_ceil(1024)
-                        ))
-                        .clicked()
-                    {
-                        *cmd = Command::Download(id(f))
-                    }
+                        ));
+                        if ui.button("Vista previa segura").clicked() {
+                            *cmd = Command::Preview(id(f));
+                        }
+                        if ui.button("Guardar").clicked() {
+                            *cmd = Command::Download(id(f));
+                        }
+                    });
                 }
                 ui.add_space(15.);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if action(ui, "Responder", 116.) {
-                        self.draft = Some(Draft::reply(m, me, false))
+                        self.draft = Some(Draft::reply(m, owner, 0))
+                    }
+                    if ui.button("Responder a todos").clicked() {
+                        self.draft = Some(Draft::reply(m, owner, 1))
                     }
                     if ui.button("Reenviar").clicked() {
-                        self.draft = Some(Draft::reply(m, me, true))
+                        self.draft = Some(Draft::reply(m, owner, 2))
                     }
                 });
             });
@@ -834,6 +1595,8 @@ impl Inbox {
     fn list(&mut self, ui: &mut Ui, data: &Value, labels: &BTreeSet<&str>, cmd: &mut Command) {
         let title = if self.filter.everywhere {
             "Todos los correos".to_string()
+        } else if !self.custom_folder.is_empty() {
+            folder_name(&self.custom_folder).to_string()
         } else if self.label.is_empty() {
             FOLDERS[self.folder].1.to_string()
         } else {
@@ -848,12 +1611,22 @@ impl Inbox {
             if ui.selectable_label(self.unread, "Sin leer").clicked() {
                 self.unread = true;
             }
-            if ui.button("Actualizar").clicked() {
+            if ui.button("Actualizar").on_hover_text("Ctrl+R").clicked() {
                 *cmd = if data["imap"] == true {
                     Command::Sync
                 } else {
                     Command::Reload
                 }
+            }
+            if !self.query.is_empty() && ui.button("Guardar búsqueda").clicked() {
+                self.settings_open = true;
+                self.forms.search_query = self.query.clone();
+                if self.forms.search_name.is_empty() {
+                    self.forms.search_name = self.query.chars().take(40).collect();
+                }
+            }
+            if data["settings"]["threads"] == true {
+                ui.label(Text::new("Hilos agrupados").small().color(look::muted()));
             }
         });
         // Barra de filtros del buscador. La selección se conserva al filtrar.
@@ -974,6 +1747,7 @@ impl Inbox {
                     m,
                     self.folder,
                     &self.label,
+                    &self.custom_folder,
                     self.unread,
                     &query,
                     &self.filter,
@@ -982,6 +1756,13 @@ impl Inbox {
             })
             .collect();
         sort_messages(&mut rows, self.filter.sort);
+        self.visible_ids = rows.iter().map(|m| id(m)).collect();
+        if self
+            .cursor_id
+            .is_none_or(|cursor| !self.visible_ids.contains(&cursor))
+        {
+            self.cursor_id = self.visible_ids.first().copied();
+        }
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             let visible_checked = rows
@@ -1048,7 +1829,7 @@ impl Inbox {
                 let mark = rows
                     .iter()
                     .any(|m| self.checked.contains(&id(m)) && m["unread"] == true);
-                self.toolbar(ui, labels, mark, cmd);
+                self.toolbar(ui, data, labels, mark, cmd);
             }
         });
         ui.separator();
@@ -1103,56 +1884,645 @@ impl Inbox {
             }
             return;
         }
+        // Agrupación por hilos: representante + contador, expandible.
+        let threads_on = data["settings"]["threads"] == true && self.query.is_empty();
+        let mut display: Vec<(&Value, usize, String, bool)> = Vec::new();
+        if threads_on {
+            let mut counts: std::collections::HashMap<String, usize> = Default::default();
+            for m in &rows {
+                *counts.entry(s(&m["thread_key"]).to_owned()).or_default() += 1;
+            }
+            let mut seen = HashSet::new();
+            for m in &rows {
+                let key = s(&m["thread_key"]).to_owned();
+                let count = counts.get(&key).copied().unwrap_or(1);
+                if count <= 1 {
+                    display.push((m, 1, key, false));
+                } else if self.expanded_threads.contains(&key) {
+                    display.push((m, count, key, true));
+                } else if seen.insert(key.clone()) {
+                    display.push((m, count, key, false));
+                }
+            }
+        } else {
+            display = rows
+                .iter()
+                .map(|m| (*m, 1, s(&m["thread_key"]).to_owned(), false))
+                .collect();
+        }
         ScrollArea::vertical()
             .id_salt((
-                "lista_correo",
-                self.folder,
-                &self.label,
-                self.unread,
-                &self.query,
-                self.filter.everywhere,
-                self.filter.field,
-                self.filter.starred,
-                self.filter.attachments,
-                self.filter.period,
-                self.filter.sort,
+                (
+                    "lista_correo",
+                    self.folder,
+                    &self.label,
+                    &self.custom_folder,
+                    self.unread,
+                    &self.query,
+                ),
+                (
+                    self.filter.everywhere,
+                    self.filter.field,
+                    self.filter.starred,
+                    self.filter.attachments,
+                    self.filter.period,
+                    self.filter.sort,
+                    threads_on,
+                ),
             ))
-            .show_rows(ui, 62., rows.len(), |ui, range| {
+            .show_rows(ui, 62., display.len(), |ui, range| {
                 for i in range {
-                    let m = rows[i];
+                    let (m, thread_count, thread_key, expanded) = &display[i];
+                    let m = *m;
                     let key = id(m);
-                    let folder_tag = self
-                        .filter
-                        .everywhere
-                        .then(|| folder_name(s(&m["folder"])));
-                    match row(
-                        ui,
-                        m,
-                        s(&data["me"]),
-                        self.checked.contains(&key),
-                        folder_tag,
-                    ) {
-                        Some(0) => {
-                            if !self.checked.remove(&key) {
-                                self.checked.insert(key);
-                            }
-                        }
-                        Some(1) => {
-                            *cmd =
-                                Command::Update(json!({"ids":[key],"starred":m["starred"]!=true}))
-                        }
-                        Some(_) => {
-                            if m["folder"] == "draft" {
-                                self.draft = Some(Draft::edit(m))
+                    ui.horizontal(|ui| {
+                        if *thread_count > 1 {
+                            let label = if *expanded {
+                                format!("▾ {thread_count}")
                             } else {
-                                *cmd = Command::Open(key)
+                                format!("▸ {thread_count}")
+                            };
+                            if ui
+                                .add_sized([46., 62.], Button::new(label))
+                                .on_hover_text("Mostrar u ocultar el hilo")
+                                .clicked()
+                            {
+                                if !self.expanded_threads.remove(thread_key) {
+                                    self.expanded_threads.insert(thread_key.clone());
+                                }
                             }
                         }
-                        None => {}
-                    }
+                        let folder_tag = if self.filter.everywhere {
+                            Some(folder_name(s(&m["folder"])).to_owned())
+                        } else if data["me"] == "*" {
+                            Some(s(&m["owner"]).to_owned())
+                        } else if m["answered"] == true {
+                            Some("Respondido".to_owned())
+                        } else if !s(&m["scheduled_at"]).is_empty() {
+                            Some(format!("Programado {}", stamp(&m["scheduled_at"], false)))
+                        } else if !s(&m["snoozed_until"]).is_empty() {
+                            Some(format!("Hasta {}", stamp(&m["snoozed_until"], false)))
+                        } else {
+                            None
+                        };
+                        match row(
+                            ui,
+                            m,
+                            s(&data["me"]),
+                            self.checked.contains(&key),
+                            self.cursor_id == Some(key),
+                            folder_tag.as_deref(),
+                        ) {
+                            Some(0) => {
+                                if !self.checked.remove(&key) {
+                                    self.checked.insert(key);
+                                }
+                                self.cursor_id = Some(key);
+                            }
+                            Some(1) => {
+                                *cmd = Command::Update(
+                                    json!({"ids":[key],"starred":m["starred"]!=true}),
+                                )
+                            }
+                            Some(_) => {
+                                self.cursor_id = Some(key);
+                                if matches!(s(&m["folder"]), "draft" | "scheduled") {
+                                    self.draft = Some(Draft::edit(m))
+                                } else {
+                                    *cmd = Command::Open(key)
+                                }
+                            }
+                            None => {}
+                        }
+                    });
                 }
             });
     }
+    fn settings_window(&mut self, ui: &mut Ui, data: &Value, cmd: &mut Command) {
+        if !self.settings_open {
+            return;
+        }
+        let owner = if data["me"] == "*" {
+            arr(&data["accounts"])
+                .first()
+                .map(|value| s(value).to_owned())
+                .unwrap_or_default()
+        } else {
+            s(&data["me"]).to_owned()
+        };
+        if !self.forms.loaded {
+            self.forms.display_name = s(&data["settings"]["display_name"]).into();
+            self.forms.signature = s(&data["settings"]["signature"]).into();
+            self.forms.reply_to = s(&data["settings"]["reply_to"]).into();
+            if self.forms.rule_field.is_empty() {
+                self.forms.rule_field = "from".into();
+                self.forms.rule_operator = "contains".into();
+                self.forms.rule_action = "label".into();
+            }
+            self.forms.loaded = true;
+        }
+        let mut open = true;
+        egui::Window::new("Ajustes de correo")
+            .open(&mut open)
+            .default_width(680.)
+            .default_height(620.)
+            .show(ui.ctx(), |ui| {
+                ui.label(
+                    Text::new(format!("Cuenta: {owner}"))
+                        .small()
+                        .color(look::muted()),
+                );
+                ScrollArea::vertical()
+                    .id_salt("ajustes_correo")
+                    .show(ui, |ui| {
+                        ui.heading("Cuenta y avisos");
+                        let settings = &data["settings"];
+                        let mut notifications = settings["notifications"] == true;
+                        let mut tray = settings["tray"] == true;
+                        let mut close_to_tray = settings["close_to_tray"] == true;
+                        let mut threads = settings["threads"] == true;
+                        let mut unified = settings["unified"] == true;
+                        let mut undo = settings["undo_seconds"].as_i64().unwrap_or(10);
+                        let mut changed = false;
+                        changed |= ui
+                            .checkbox(&mut notifications, "Notificaciones del sistema")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut tray, "Icono en la bandeja del sistema")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut close_to_tray, "Cerrar a la bandeja")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut threads, "Agrupar por hilos")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut unified, "Bandeja unificada por defecto")
+                            .changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Deshacer envío (segundos)");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut undo).range(0..=120))
+                                .changed();
+                        });
+                        if changed {
+                            *cmd = Command::Api(
+                                "/api/mail-settings".into(),
+                                json!({"owner":owner,"notifications":notifications,"tray":tray,
+                                       "close_to_tray":close_to_tray,"threads":threads,
+                                       "unified":unified,"undo_seconds":undo}),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Nombre visible");
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.display_name)
+                                    .desired_width(260.),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Responder a");
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.reply_to)
+                                    .desired_width(260.),
+                            );
+                        });
+                        ui.label("Firma");
+                        ui.add(
+                            TextEdit::multiline(&mut self.forms.signature)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3),
+                        );
+                        if ui.button("Guardar identidad y firma").clicked() {
+                            *cmd = Command::Api(
+                                "/api/mail-settings".into(),
+                                json!({"owner":owner,"display_name":self.forms.display_name,
+                                       "reply_to":self.forms.reply_to,
+                                       "signature":self.forms.signature}),
+                            );
+                        }
+                        ui.menu_button("Olvidar credenciales guardadas", |ui| {
+                            ui.label("Se borrarán del llavero del sistema.");
+                            if ui.button("Confirmar olvido").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/mail-settings".into(),
+                                    json!({"owner":owner,"forget_credentials":true}),
+                                );
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.separator();
+                        ui.heading("Reglas");
+                        for rule in arr(&data["rules"]) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!(
+                                    "{} · {} {} «{}» → {} {}",
+                                    s(&rule["name"]),
+                                    s(&rule["field"]),
+                                    s(&rule["operator"]),
+                                    s(&rule["pattern"]),
+                                    s(&rule["action"]),
+                                    s(&rule["action_value"])
+                                ));
+                                let mut enabled = rule["enabled"] == true;
+                                if ui.checkbox(&mut enabled, "Activa").changed() {
+                                    let mut payload = rule.clone();
+                                    payload["owner"] = json!(owner);
+                                    payload["enabled"] = json!(enabled);
+                                    *cmd = Command::Api("/api/rules".into(), payload);
+                                }
+                                if ui.small_button("Borrar").clicked() {
+                                    *cmd = Command::Api(
+                                        "/api/rules".into(),
+                                        json!({"owner":owner,"id":rule["id"],"delete":true}),
+                                    );
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.rule_name)
+                                    .hint_text("Nombre")
+                                    .desired_width(130.),
+                            );
+                            egui::ComboBox::from_id_salt("regla_campo")
+                                .selected_text(&self.forms.rule_field)
+                                .show_ui(ui, |ui| {
+                                    for field in
+                                        ["from", "to", "cc", "subject", "body", "label", "attachment"]
+                                    {
+                                        ui.selectable_value(
+                                            &mut self.forms.rule_field,
+                                            field.to_owned(),
+                                            field,
+                                        );
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt("regla_operador")
+                                .selected_text(&self.forms.rule_operator)
+                                .show_ui(ui, |ui| {
+                                    for operator in [
+                                        "contains",
+                                        "equals",
+                                        "starts",
+                                        "ends",
+                                        "not_contains",
+                                        "regex",
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.forms.rule_operator,
+                                            operator.to_owned(),
+                                            operator,
+                                        );
+                                    }
+                                });
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.rule_pattern)
+                                    .hint_text("Texto o regex")
+                                    .desired_width(150.),
+                            );
+                            egui::ComboBox::from_id_salt("regla_accion")
+                                .selected_text(&self.forms.rule_action)
+                                .show_ui(ui, |ui| {
+                                    for action in [
+                                        "label",
+                                        "star",
+                                        "read",
+                                        "archive",
+                                        "trash",
+                                        "spam",
+                                        "inbox",
+                                        "move",
+                                        "snooze",
+                                        "mute",
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.forms.rule_action,
+                                            action.to_owned(),
+                                            action,
+                                        );
+                                    }
+                                });
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.rule_value)
+                                    .hint_text("Valor")
+                                    .desired_width(120.),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Crear regla").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/rules".into(),
+                                    json!({"owner":owner,"name":self.forms.rule_name,
+                                           "field":self.forms.rule_field,
+                                           "operator":self.forms.rule_operator,
+                                           "pattern":self.forms.rule_pattern,
+                                           "action":self.forms.rule_action,
+                                           "action_value":self.forms.rule_value,
+                                           "enabled":true,"priority":100}),
+                                );
+                            }
+                            if ui.button("Crear y aplicar a Recibidos").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/rules".into(),
+                                    json!({"owner":owner,"name":self.forms.rule_name,
+                                           "field":self.forms.rule_field,
+                                           "operator":self.forms.rule_operator,
+                                           "pattern":self.forms.rule_pattern,
+                                           "action":self.forms.rule_action,
+                                           "action_value":self.forms.rule_value,
+                                           "enabled":true,"priority":100,
+                                           "apply_existing":true}),
+                                );
+                            }
+                        });
+
+                        ui.separator();
+                        ui.heading("Plantillas");
+                        for template in arr(&data["templates"]) {
+                            ui.horizontal(|ui| {
+                                ui.label(s(&template["name"]));
+                                if ui.small_button("Editar").clicked() {
+                                    self.forms.template_name = s(&template["name"]).into();
+                                    self.forms.template_subject =
+                                        s(&template["subject"]).into();
+                                    self.forms.template_body = s(&template["body"]).into();
+                                }
+                                if ui.small_button("Borrar").clicked() {
+                                    *cmd = Command::Api(
+                                        "/api/templates".into(),
+                                        json!({"owner":owner,"id":template["id"],"delete":true}),
+                                    );
+                                }
+                            });
+                        }
+                        ui.add(
+                            TextEdit::singleline(&mut self.forms.template_name)
+                                .hint_text("Nombre de plantilla"),
+                        );
+                        ui.add(
+                            TextEdit::singleline(&mut self.forms.template_subject)
+                                .hint_text("Asunto"),
+                        );
+                        ui.add(
+                            TextEdit::multiline(&mut self.forms.template_body)
+                                .hint_text("Texto")
+                                .desired_rows(3),
+                        );
+                        if ui.button("Guardar plantilla").clicked() {
+                            *cmd = Command::Api(
+                                "/api/templates".into(),
+                                json!({"owner":owner,"name":self.forms.template_name,
+                                       "subject":self.forms.template_subject,
+                                       "body":self.forms.template_body}),
+                            );
+                        }
+
+                        ui.separator();
+                        ui.heading("Contactos");
+                        for contact in arr(&data["contacts"]).iter().take(30) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!(
+                                    "{}{} <{}> · {} usos",
+                                    if contact["favorite"] == true { "★ " } else { "" },
+                                    s(&contact["name"]),
+                                    s(&contact["email"]),
+                                    contact["uses"]
+                                ));
+                                if ui.small_button("Favorito").clicked() {
+                                    *cmd = Command::Api(
+                                        "/api/contacts".into(),
+                                        json!({"owner":owner,"email":contact["email"],
+                                               "name":contact["name"],
+                                               "favorite":contact["favorite"]!=true}),
+                                    );
+                                }
+                                if ui.small_button("Borrar").clicked() {
+                                    *cmd = Command::Api(
+                                        "/api/contacts".into(),
+                                        json!({"owner":owner,"email":contact["email"],
+                                               "name":"","delete":true}),
+                                    );
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.contact_name)
+                                    .hint_text("Nombre"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.contact_email)
+                                    .hint_text("correo@ejemplo.es"),
+                            );
+                            if ui.button("Añadir contacto").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/contacts".into(),
+                                    json!({"owner":owner,"name":self.forms.contact_name,
+                                           "email":self.forms.contact_email,"favorite":false}),
+                                );
+                            }
+                        });
+
+                        ui.separator();
+                        ui.heading("Remitentes de confianza");
+                        ui.label(
+                            Text::new("Sus imágenes externas se cargan automáticamente.")
+                                .small()
+                                .color(look::muted()),
+                        );
+                        for trusted in arr(&data["trusted"]) {
+                            ui.horizontal(|ui| {
+                                ui.label(s(&trusted["sender"]));
+                                if ui.small_button("Quitar").clicked() {
+                                    *cmd = Command::Api(
+                                        "/api/trusted".into(),
+                                        json!({"owner":owner,"sender":trusted["sender"],
+                                               "delete":true}),
+                                    );
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.trusted_sender)
+                                    .hint_text("remitente@ejemplo.es"),
+                            );
+                            if ui.button("Confiar").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/trusted".into(),
+                                    json!({"owner":owner,"sender":self.forms.trusted_sender,
+                                           "load_images":true}),
+                                );
+                            }
+                        });
+
+                        ui.separator();
+                        ui.heading("Carpetas del servidor");
+                        for folder in arr(&data["folders"]) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!(
+                                    "{} → {}",
+                                    s(&folder["remote"]),
+                                    folder_name(s(&folder["local"]))
+                                ));
+                                if s(&folder["local"]).starts_with("custom:") {
+                                    if ui.small_button("Borrar").clicked() {
+                                        *cmd = Command::Api(
+                                            "/api/folders".into(),
+                                            json!({"owner":owner,"action":"delete",
+                                                   "remote":folder["remote"]}),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.folder_name)
+                                    .hint_text("Nueva carpeta o nuevo nombre"),
+                            );
+                            if ui.button("Crear carpeta").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/folders".into(),
+                                    json!({"owner":owner,"action":"create",
+                                           "remote":self.forms.folder_name}),
+                                );
+                            }
+                            if !self.custom_folder.is_empty()
+                                && ui.button("Renombrar carpeta abierta").clicked()
+                            {
+                                let remote = self
+                                    .custom_folder
+                                    .strip_prefix("custom:")
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                *cmd = Command::Api(
+                                    "/api/folders".into(),
+                                    json!({"owner":owner,"action":"rename","remote":remote,
+                                           "new_remote":self.forms.folder_name}),
+                                );
+                            }
+                        });
+
+                        ui.separator();
+                        ui.heading("Búsquedas guardadas");
+                        for search in arr(&data["saved_searches"]) {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}: {}",
+                                    s(&search["name"]),
+                                    s(&search["query"])
+                                ));
+                                if ui.small_button("Borrar").clicked() {
+                                    *cmd = Command::Api(
+                                        "/api/saved-searches".into(),
+                                        json!({"owner":owner,"id":search["id"],"delete":true}),
+                                    );
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.search_name)
+                                    .hint_text("Nombre"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut self.forms.search_query)
+                                    .hint_text("Consulta"),
+                            );
+                            if ui.button("Guardar búsqueda").clicked() {
+                                *cmd = Command::Api(
+                                    "/api/saved-searches".into(),
+                                    json!({"owner":owner,"name":self.forms.search_name,
+                                           "query":self.forms.search_query}),
+                                );
+                            }
+                        });
+                        ui.separator();
+                        ui.label(
+                            Text::new(
+                                "Atajos: C redactar · Ctrl+K buscar · Ctrl+R actualizar · J/K navegar · Enter abrir · E archivar · U leído/no leído · S destacar · R responder · A responder a todos · F reenviar · Supr papelera.",
+                            )
+                            .small()
+                            .color(look::muted()),
+                        );
+                    });
+            });
+        self.settings_open = open;
+    }
+
+    fn preview_window(&mut self, ui: &mut Ui) {
+        let Some(preview) = self.preview.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Vista previa segura del adjunto")
+            .open(&mut open)
+            .default_width(620.)
+            .show(ui.ctx(), |ui| {
+                ui.strong(s(&preview["name"]));
+                ui.label(format!(
+                    "{} · {} bytes",
+                    s(&preview["mime"]),
+                    preview["size"]
+                ));
+                ui.label(
+                    Text::new(format!("SHA-256 {}", s(&preview["sha256"])))
+                        .small()
+                        .color(look::muted()),
+                );
+                if preview["kind"] == "binary" {
+                    ui.label(
+                        Text::new(
+                            "Sin vista previa ejecutable: solo metadatos y huella SHA-256.",
+                        )
+                        .color(look::text(Color::from_rgb(195, 64, 48))),
+                    );
+                }
+                if let Some(data) = preview["data"].as_str() {
+                    let html = format!(
+                        "<img src=\"data:{};base64,{}\">",
+                        s(&preview["mime"]),
+                        data
+                    );
+                    crate::mailview::show(ui, &html);
+                }
+                let entries = arr(&preview["entries"]);
+                if !entries.is_empty() {
+                    ui.strong("Contenido del ZIP");
+                    ScrollArea::vertical()
+                        .id_salt("zip_previa")
+                        .max_height(220.)
+                        .show(ui, |ui| {
+                            for entry in entries {
+                                ui.label(format!(
+                                    "{} · {} bytes",
+                                    s(&entry["name"]),
+                                    entry["size"]
+                                ));
+                            }
+                        });
+                }
+                if !s(&preview["text"]).is_empty() {
+                    ScrollArea::vertical()
+                        .id_salt("texto_previa")
+                        .max_height(360.)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(s(&preview["text"]))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                }
+            });
+        if !open {
+            self.preview = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, db: &Connection, search: &str, notice: &mut String) {
         if self.data.is_none() {
             match crate::api(db, "/api/mail", None) {
@@ -1166,6 +2536,32 @@ impl Inbox {
         let Some(data) = self.data.clone() else {
             return;
         };
+        self.unread_total = data["unread_total"].as_u64().unwrap_or_default() as usize;
+        self.notifications_enabled = data["settings"]["notifications"] == true;
+        self.tray_enabled = data["settings"]["tray"] == true;
+        self.close_to_tray = data["settings"]["close_to_tray"] == true;
+        self.settings_loaded = true;
+        if !self.unified_applied {
+            self.unified_applied = true;
+            if data["settings"]["unified"] == true && data["me"] != "*" {
+                self.pending_account_switch = true;
+            }
+        }
+        if self.compose_request {
+            self.compose_request = false;
+            if self.draft.is_none() {
+                self.draft = Some(Draft::new(&data));
+            }
+        }
+        if let Some((_, deadline)) = self.undo_send {
+            if Instant::now() >= deadline {
+                self.undo_send = None;
+                self.data = None;
+                self.force_sync = Some(s(&data["me"]).to_owned());
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
         if let Some((mid, rx)) = &self.recovery {
             let result = rx.try_recv();
             if !matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
@@ -1176,7 +2572,7 @@ impl Inbox {
                 }.into();
                 if self.opened == Some(*mid) {
                     self.mime =
-                        crate::mail::read_mime(db, s(&data["me"]), *mid).unwrap_or_default();
+                        crate::mail::read_mime(db, &self.owner_of(*mid), *mid).unwrap_or_default();
                 }
                 self.recovery = None;
             }
@@ -1194,6 +2590,118 @@ impl Inbox {
             }
         }
         let mut cmd = Command::None;
+        if self.pending_account_switch {
+            self.pending_account_switch = false;
+            cmd = Command::Account("*".into());
+        }
+        if let Some(draft) = &self.draft {
+            let dirty_long_enough = draft
+                .dirty_since
+                .is_some_and(|since| since.elapsed() >= Duration::from_secs(3));
+            let save_due = draft
+                .last_saved
+                .is_none_or(|saved| saved.elapsed() >= Duration::from_secs(10));
+            if dirty_long_enough && save_due {
+                cmd = Command::Submit(true);
+            }
+            if ui.input(|input| {
+                input.modifiers.command && input.key_pressed(egui::Key::Enter)
+            }) {
+                cmd = Command::Submit(false);
+            }
+        } else {
+            let typing = ui.ctx().memory(|memory| memory.focused().is_some());
+            let (ctrl_k, ctrl_r) = ui.input(|input| {
+                (
+                    input.modifiers.command && input.key_pressed(egui::Key::K),
+                    input.modifiers.command && input.key_pressed(egui::Key::R),
+                )
+            });
+            if ctrl_k {
+                self.focus_search_request = true;
+            }
+            if ctrl_r {
+                cmd = if data["imap"] == true {
+                    Command::Sync
+                } else {
+                    Command::Reload
+                };
+            }
+            if !typing && !self.settings_open {
+                let pressed = |key| ui.input(|input| input.key_pressed(key));
+                let current_id = self.opened.or(self.cursor_id);
+                let current = current_id.and_then(|wanted| {
+                    arr(&data["messages"])
+                        .iter()
+                        .find(|message| id(message) == wanted)
+                });
+                if pressed(egui::Key::C) {
+                    self.draft = Some(Draft::new(&data));
+                } else if pressed(egui::Key::J) || pressed(egui::Key::K) {
+                    if !self.visible_ids.is_empty() {
+                        let position = self
+                            .cursor_id
+                            .and_then(|cursor| {
+                                self.visible_ids.iter().position(|id| *id == cursor)
+                            })
+                            .unwrap_or_default();
+                        let next = if pressed(egui::Key::J) {
+                            (position + 1).min(self.visible_ids.len() - 1)
+                        } else {
+                            position.saturating_sub(1)
+                        };
+                        self.cursor_id = Some(self.visible_ids[next]);
+                    }
+                } else if pressed(egui::Key::Enter) {
+                    if let Some(message) = current {
+                        if matches!(s(&message["folder"]), "draft" | "scheduled") {
+                            self.draft = Some(Draft::edit(message));
+                        } else {
+                            cmd = Command::Open(id(message));
+                        }
+                    }
+                } else if pressed(egui::Key::E) {
+                    if let Some(message) = current {
+                        cmd = Command::Update(
+                            json!({"ids":[id(message)],"folder":"archive"}),
+                        );
+                    }
+                } else if pressed(egui::Key::U) {
+                    if let Some(message) = current {
+                        cmd = Command::Update(json!({
+                            "ids":[id(message)],"unread":message["unread"]!=true
+                        }));
+                    }
+                } else if pressed(egui::Key::S) {
+                    if let Some(message) = current {
+                        cmd = Command::Update(json!({
+                            "ids":[id(message)],"starred":message["starred"]!=true
+                        }));
+                    }
+                } else if pressed(egui::Key::Delete) {
+                    if let Some(message) = current {
+                        cmd = Command::Update(
+                            json!({"ids":[id(message)],"folder":"trash"}),
+                        );
+                    }
+                } else if pressed(egui::Key::R) {
+                    if let Some(message) = current {
+                        self.draft =
+                            Some(Draft::reply(message, s(&message["owner"]), 0));
+                    }
+                } else if pressed(egui::Key::A) {
+                    if let Some(message) = current {
+                        self.draft =
+                            Some(Draft::reply(message, s(&message["owner"]), 1));
+                    }
+                } else if pressed(egui::Key::F) {
+                    if let Some(message) = current {
+                        self.draft =
+                            Some(Draft::reply(message, s(&message["owner"]), 2));
+                    }
+                }
+            }
+        }
         ui.visuals_mut().override_text_color = Some(look::ink());
         ui.spacing_mut().button_padding = egui::vec2(9., 6.);
         egui::SidePanel::left("carpetas")
@@ -1221,16 +2729,43 @@ impl Inbox {
                     (self.folder, self.draft.is_some(), self.opened, &self.label),
                 );
                 if let Some(draft) = &mut self.draft {
-                    cmd = draft.render(ui, &data, notice);
+                    let rendered = draft.render(ui, &data, notice);
+                    if !matches!(rendered, Command::None) {
+                        cmd = rendered;
+                    }
                 } else if let Some(m) = arr(&data["messages"])
                     .iter()
                     .find(|m| Some(id(m)) == self.opened)
                 {
-                    self.read(db, ui, m, s(&data["me"]), &labels, &mut cmd);
+                    self.read(db, ui, &data, m, s(&data["me"]), &labels, &mut cmd);
                 } else {
                     self.list(ui, &data, &labels, &mut cmd);
                 }
             });
+        self.settings_window(ui, &data, &mut cmd);
+        self.preview_window(ui);
+        if let Some((message_id, deadline)) = self.undo_send {
+            let seconds = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                + 1;
+            egui::Area::new(egui::Id::new("deshacer_envio"))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -24.))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Enviando en {seconds} s"));
+                            if ui.button("Deshacer").clicked() {
+                                cmd = Command::Update(json!({
+                                    "ids":[message_id],"folder":"draft","scheduled_at":""
+                                }));
+                                self.undo_send = None;
+                                *notice = "Envío deshecho; queda en Borradores".into();
+                            }
+                        });
+                    });
+                });
+        }
         if !matches!(cmd, Command::None) {
             if let Err(e) = self.run(db, cmd, notice) {
                 *notice = e.to_string();
@@ -1240,7 +2775,13 @@ impl Inbox {
     }
 }
 fn belongs(m: &Value, folder: usize, label: &str) -> bool {
-    if !label.is_empty() {
+    belongs_custom(m, folder, label, "")
+}
+
+fn belongs_custom(m: &Value, folder: usize, label: &str, custom: &str) -> bool {
+    if !custom.is_empty() {
+        m["folder"] == custom
+    } else if !label.is_empty() {
         m["folder"] != "trash" && m["label"] == label
     } else if folder == 1 {
         m["folder"] != "trash" && m["starred"] == true
@@ -1363,7 +2904,7 @@ fn compact_contacts() {
     );
 }
 
-fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, folder_tag: Option<&str>) -> Option<u8> {
+fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_tag: Option<&str>) -> Option<u8> {
     use egui::{Align2, FontId, Rect, pos2, vec2};
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 62.), egui::Sense::click());
@@ -1371,7 +2912,7 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, folder_tag: Option<&str>
     let unread = m["unread"] == true;
     let x = r.left();
     let y = r.center().y;
-    let bg = if checked {
+    let bg = if checked || selected {
         look::soft()
     } else if response.hovered() {
         look::hover()
@@ -1564,14 +3105,20 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, folder_tag: Option<&str>
 impl Inbox {
     pub fn flush(&mut self, db: &Connection) -> Result<()> {
         if let Some(d) = self.draft.as_mut() {
-            if d.to.is_empty() && d.subject.is_empty() && d.body.is_empty() && d.files.is_empty() {
+            if d.to.is_empty()
+                && d.cc.is_empty()
+                && d.bcc.is_empty()
+                && d.subject.is_empty()
+                && d.body.trim().is_empty()
+                && d.files.is_empty()
+            {
                 return Ok(());
             }
             let saved = crate::api(
                 db,
                 "/api/draft",
                 Some(
-                    json!({"id":d.current,"to":d.to,"subject":d.subject,"body":d.body,"attachments":d.files}),
+                    d.payload(),
                 ),
             )?;
             d.current = Some(id(&saved));
@@ -1616,6 +3163,9 @@ mod tests {
                 .count(),
             1
         );
+        if let Some(data) = inbox.data.as_mut().and_then(Arc::get_mut) {
+            data["settings"]["undo_seconds"] = json!(0);
+        }
         let mut notice = String::new();
         inbox.run(&db, Command::Submit(false), &mut notice)?;
         inbox.run(&db, Command::Account("alex".into()), &mut notice)?;
@@ -1637,7 +3187,7 @@ mod tests {
         });
         let plain = MailFilter::default();
         let matches = |raw: &str, filter: &MailFilter| {
-            message_matches(&mail, 0, "", false, &parse_query(raw), filter, today)
+            message_matches(&mail, 0, "", "", false, &parse_query(raw), filter, today)
         };
         // En Recibidos no sale (está archivado); en todas las carpetas, sí.
         assert!(!matches("examen", &plain));
@@ -1684,6 +3234,7 @@ mod tests {
             &trashed,
             0,
             "",
+            "",
             false,
             &parse_query(""),
             &everywhere,
@@ -1691,7 +3242,8 @@ mod tests {
         ));
         assert!(message_matches(
             &trashed,
-            5,
+            8,
+            "",
             "",
             false,
             &parse_query(""),

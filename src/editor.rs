@@ -66,6 +66,11 @@ struct Style {
     spacing: u8,
     size: u8,
     color: Color32,
+    link: u16,
+    bookmark: u16,
+    footnote: u16,
+    comment: u16,
+    change: u8, // 0 sin cambio · 1 inserción · 2 borrado
 }
 impl Default for Style {
     fn default() -> Self {
@@ -76,6 +81,11 @@ impl Default for Style {
             spacing: 145,
             size: 17,
             color: INK,
+            link: 0,
+            bookmark: 0,
+            footnote: 0,
+            comment: 0,
+            change: 0,
         }
     }
 }
@@ -130,7 +140,7 @@ impl Style {
             _ => (),
         }
     }
-    fn wrap(self, s: &str) -> String {
+    fn wrap(self, s: &str, page: &Page) -> String {
         let mut t = html_escape::encode_text(s).into_owned();
         for (f, tag) in [
             (B, "strong"),
@@ -170,10 +180,45 @@ impl Style {
                 self.color.b()
             ))
         }
-        if attr.is_empty() {
-            t
-        } else {
-            format!(r#"<span style="{attr}">{t}</span>"#)
+        if !attr.is_empty() {
+            t = format!(r#"<span style="{attr}">{t}</span>"#);
+        }
+        if self.comment != 0 {
+            if let Some(id) = page.comments.get(self.comment as usize - 1) {
+                t = format!(
+                    r#"<span data-comment="{}">{t}</span>"#,
+                    html_escape::encode_double_quoted_attribute(id)
+                );
+            }
+        }
+        if self.bookmark != 0 {
+            if let Some(name) = page.bookmarks.get(self.bookmark as usize - 1) {
+                t = format!(
+                    r#"<a id="{}">{t}</a>"#,
+                    html_escape::encode_double_quoted_attribute(name)
+                );
+            }
+        }
+        if self.link != 0 {
+            if let Some(href) = page.links.get(self.link as usize - 1) {
+                t = format!(
+                    r#"<a href="{}">{t}</a>"#,
+                    html_escape::encode_double_quoted_attribute(href)
+                );
+            }
+        }
+        if self.footnote != 0 {
+            if let Some(note) = page.footnotes.get(self.footnote as usize - 1) {
+                t = format!(
+                    r#"<sup data-footnote="{}">{t}</sup>"#,
+                    html_escape::encode_double_quoted_attribute(note)
+                );
+            }
+        }
+        match self.change {
+            1 => format!("<ins>{t}</ins>"),
+            2 => format!("<del>{t}</del>"),
+            _ => t,
         }
     }
 }
@@ -186,7 +231,31 @@ struct Page {
     typing: Style,
     modified: bool,
     align: Alignment,
+    links: Vec<String>,
+    bookmarks: Vec<String>,
+    footnotes: Vec<String>,
+    comments: Vec<String>,
 }
+fn decode_html_attr(value: &str) -> String {
+    html_escape::decode_html_entities(value).into_owned()
+}
+
+pub fn valid_link(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with('#')
+        || value.starts_with("mailto:")
+        || value.starts_with("https://")
+        || value.starts_with("http://")
+}
+
+fn valid_anchor(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
 impl Page {
     fn push(&mut self, s: &str, style: Style) {
         self.text.push_str(s);
@@ -195,7 +264,7 @@ impl Page {
     }
     fn parse(html: &str) -> Self {
         let token = Regex::new(r#"(?s)<(?:[^<>"']|"[^"]*"|'[^']*')*>|[^<]+|<"#).unwrap();
-        let attrs = Regex::new(r#"([a-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap();
+        let attrs = Regex::new(r#"([A-Za-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap();
         let mut page = Self::default();
         let mut stack: Vec<(String, Style)> = vec![];
         let mut style = Style::default();
@@ -221,15 +290,14 @@ impl Page {
                 block = true;
                 continue;
             }
-            let raw = t[1..t.len() - 1]
-                .trim()
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
-            let tag = raw
+            let raw = t[1..t.len() - 1].trim().trim_end_matches('/');
+            let tag_owned = raw
                 .trim_start_matches('/')
                 .split_whitespace()
                 .next()
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let tag = tag_owned.as_str();
             if tag.starts_with('!') || tag.is_empty() {
                 continue;
             }
@@ -321,9 +389,50 @@ impl Page {
                 }
                 _ => (),
             }
-            for a in attrs.captures_iter(&raw) {
+            let attr = |name: &str| {
+                attrs.captures_iter(raw).find_map(|a| {
+                    a[1].eq_ignore_ascii_case(name).then(|| {
+                        decode_html_attr((2..=4).find_map(|i| a.get(i)).unwrap().as_str())
+                    })
+                })
+            };
+            match tag {
+                "a" => {
+                    if let Some(href) = attr("href").filter(|href| valid_link(href)) {
+                        page.links.push(href);
+                        style.link = page.links.len().min(u16::MAX as usize) as u16;
+                        style.flags |= U;
+                        style.color = BLUE;
+                    }
+                    if let Some(name) = attr("id").or_else(|| attr("name")) {
+                        if valid_anchor(&name) {
+                            page.bookmarks.push(name);
+                            style.bookmark =
+                                page.bookmarks.len().min(u16::MAX as usize) as u16;
+                        }
+                    }
+                }
+                "sup" => {
+                    if let Some(note) = attr("data-footnote") {
+                        page.footnotes.push(note);
+                        style.footnote =
+                            page.footnotes.len().min(u16::MAX as usize) as u16;
+                    }
+                }
+                "ins" => style.change = 1,
+                "del" => style.change = 2,
+                _ => (),
+            }
+            if let Some(comment) = attr("data-comment") {
+                if !comment.is_empty() {
+                    page.comments.push(comment);
+                    style.comment = page.comments.len().min(u16::MAX as usize) as u16;
+                    style.flags |= MARK;
+                }
+            }
+            for a in attrs.captures_iter(raw) {
                 let v = (2..=4).find_map(|i| a.get(i)).unwrap().as_str();
-                if &a[1] == "style" {
+                if a[1].eq_ignore_ascii_case("style") {
                     for pair in v.split(';') {
                         if let Some((key, val)) = pair.split_once(':') {
                             if key.trim() == "text-align" {
@@ -339,7 +448,7 @@ impl Page {
                         }
                     }
                 } else {
-                    style.css(&a[1], v)
+                    style.css(&a[1].to_ascii_lowercase(), v)
                 }
             }
         }
@@ -378,7 +487,34 @@ impl Page {
         for paragraph in self.text.split('\n') {
             let heading = self.styles.get(pos).map_or(0, |s| s.heading);
             let tag = ["p", "h1", "h2", "h3", "h4", "h5", "h6"][heading as usize];
-            html.push_str(&format!("<{tag}{}>", self.align.css()));
+            if heading > 0 {
+                let slug: String = paragraph
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .map(|c| match c {
+                        'á' | 'à' | 'ä' | 'â' => 'a',
+                        'é' | 'è' | 'ë' | 'ê' => 'e',
+                        'í' | 'ì' | 'ï' | 'î' => 'i',
+                        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+                        'ú' | 'ù' | 'ü' | 'û' => 'u',
+                        'ñ' => 'n',
+                        'ç' => 'c',
+                        c if c.is_ascii_alphanumeric() => c,
+                        _ => '-',
+                    })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                html.push_str(&format!(
+                    r#"<{tag} id="{}"{}>"#,
+                    html_escape::encode_double_quoted_attribute(&slug),
+                    self.align.css()
+                ));
+            } else {
+                html.push_str(&format!("<{tag}{}>", self.align.css()));
+            }
             if paragraph.is_empty() {
                 html.push_str("<br>");
             }
@@ -387,14 +523,14 @@ impl Page {
             for (i, _) in paragraph.char_indices() {
                 let current = self.styles[pos];
                 if current != prev {
-                    html.push_str(&prev.wrap(&paragraph[start..i]));
+                    html.push_str(&prev.wrap(&paragraph[start..i], self));
                     start = i;
                     prev = current;
                 }
                 pos += 1;
             }
             if start < paragraph.len() {
-                html.push_str(&prev.wrap(&paragraph[start..]));
+                html.push_str(&prev.wrap(&paragraph[start..], self));
             }
             html.push_str(&format!("</{tag}>"));
             pos += 1;
@@ -455,6 +591,7 @@ struct Buffer<'a> {
     marks: &'a RefCell<Vec<Style>>,
     typing: Style,
     before: Option<(String, Vec<Style>)>,
+    track: bool,
 }
 impl Buffer<'_> {
     fn begin(&mut self) {
@@ -474,15 +611,25 @@ impl TextBuffer for Buffer<'_> {
         self.begin();
         let i = i.min(self.marks.borrow().len());
         let n = self.value.insert_text(s, i);
+        let mut style = self.typing;
+        if self.track {
+            style.change = 1;
+        }
         self.marks
             .borrow_mut()
-            .splice(i..i, std::iter::repeat_n(self.typing, n));
+            .splice(i..i, std::iter::repeat_n(style, n));
         n
     }
     fn delete_char_range(&mut self, r: Range<usize>) {
         self.begin();
         let len = self.marks.borrow().len();
         let range = r.start.min(len)..r.end.min(len);
+        if self.track && !range.is_empty() {
+            for style in &mut self.marks.borrow_mut()[range] {
+                style.change = 2;
+            }
+            return;
+        }
         self.value.delete_char_range(range.clone());
         self.marks.borrow_mut().drain(range);
     }
@@ -530,10 +677,11 @@ fn layout(
         let size = p.size as f32;
         let family = p.family(bold);
         let scale = if p.has(SUB | SUP) { 0.75 } else { 1. };
-        let display = if p.has(MARK) {
-            INK
-        } else {
-            look::text(p.color)
+        let display = match p.change {
+            1 => Color32::from_rgb(20, 130, 70),
+            2 => Color32::from_rgb(195, 64, 48),
+            _ if p.has(MARK) => INK,
+            _ => look::text(p.color),
         };
         let line = egui::Stroke::new(1., display);
         job.append(
@@ -553,12 +701,12 @@ fn layout(
                 italics: p.has(I),
                 underline: if misspelled {
                     egui::Stroke::new(1.6_f32, Color32::from_rgb(205, 45, 45))
-                } else if p.has(U) {
+                } else if p.has(U) || p.change == 1 {
                     line
                 } else {
                     egui::Stroke::NONE
                 },
-                strikethrough: if p.has(S) { line } else { egui::Stroke::NONE },
+                strikethrough: if p.has(S) || p.change == 2 { line } else { egui::Stroke::NONE },
                 background: if p.has(MARK) {
                     Color32::from_rgb(255, 239, 153)
                 } else {
@@ -612,11 +760,12 @@ pub struct Editor {
     warning: bool,
     spell_cache: Option<(u64, crate::spell::Lang, Vec<(Range<usize>, String)>)>,
     height_cache: Option<(u64, u32, f32)>,
+    track_changes: bool,
 }
 impl Editor {
     pub fn new(html: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let warning = Regex::new("(?i)<(img|table|svg|video|a |iframe)")
+        let warning = Regex::new("(?i)<(img|table|svg|video|iframe)")
             .unwrap()
             .is_match(html);
         Self {
@@ -628,6 +777,7 @@ impl Editor {
             warning,
             spell_cache: None,
             height_cache: None,
+            track_changes: false,
         }
     }
     pub fn text(&self) -> String {
@@ -659,6 +809,10 @@ impl Editor {
         tail.page.styles = self.page.styles.split_off(at);
         tail.page.text = self.page.text.split_off(byte);
         tail.page.align = self.page.align;
+        tail.page.links = self.page.links.clone();
+        tail.page.bookmarks = self.page.bookmarks.clone();
+        tail.page.footnotes = self.page.footnotes.clone();
+        tail.page.comments = self.page.comments.clone();
         tail.page.modified = true;
         tail.page.sel = sel.start.saturating_sub(at)..sel.end.saturating_sub(at);
         tail.page.refresh();
@@ -771,6 +925,262 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         ranges.len()
+    }
+    pub fn set_track_changes(&mut self, on: bool) {
+        self.track_changes = on;
+    }
+    pub fn selected_text(&self) -> String {
+        self.page
+            .text
+            .chars()
+            .skip(self.page.sel.start)
+            .take(self.page.sel.end - self.page.sel.start)
+            .collect()
+    }
+    pub fn select_range(&mut self, range: Range<usize>) {
+        let len = self.page.styles.len();
+        self.page.sel = range.start.min(len)..range.end.min(len);
+        self.page.refresh();
+    }
+    pub fn headings(&self) -> Vec<(u8, String, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for line in self.page.text.split('\n') {
+            let heading = self.page.styles.get(pos).map_or(0, |style| style.heading);
+            if heading > 0 && !line.trim().is_empty() {
+                out.push((heading, line.trim().to_owned(), pos));
+            }
+            pos += line.chars().count() + 1;
+        }
+        out
+    }
+    pub fn find_ranges(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+        regex: bool,
+    ) -> Result<Vec<Range<usize>>, String> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = if regex {
+            query.to_owned()
+        } else {
+            regex::escape(query)
+        };
+        let pattern = if whole_word {
+            format!(r"\b(?:{pattern})\b")
+        } else {
+            pattern
+        };
+        let mut builder = regex::RegexBuilder::new(&pattern);
+        builder.case_insensitive(!case_sensitive).unicode(true);
+        let finder = builder
+            .build()
+            .map_err(|error| format!("Expresión no válida: {error}"))?;
+        let char_offsets: Vec<usize> = self
+            .page
+            .text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain([self.page.text.len()])
+            .collect();
+        let byte_to_char = |byte: usize| {
+            char_offsets
+                .binary_search(&byte)
+                .unwrap_or_else(|index| index.saturating_sub(1))
+        };
+        Ok(finder
+            .find_iter(&self.page.text)
+            .filter(|found| !found.as_str().is_empty())
+            .map(|found| byte_to_char(found.start())..byte_to_char(found.end()))
+            .collect())
+    }
+    pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) -> bool {
+        if range.end > self.page.styles.len() || range.start > range.end {
+            return false;
+        }
+        let old = self.page.clone();
+        let style = self
+            .page
+            .styles
+            .get(range.start)
+            .copied()
+            .unwrap_or(self.page.typing);
+        let mut chars: Vec<char> = self.page.text.chars().collect();
+        chars.splice(range.clone(), replacement.chars());
+        self.page.styles.splice(
+            range.clone(),
+            std::iter::repeat_n(style, replacement.chars().count()),
+        );
+        self.page.text = chars.into_iter().collect();
+        let end = range.start + replacement.chars().count();
+        self.page.sel = range.start..end;
+        self.page.refresh();
+        self.remember(old);
+        self.spell_cache = None;
+        self.height_cache = None;
+        true
+    }
+    pub fn replace_ranges(&mut self, ranges: &[Range<usize>], replacement: &str) -> usize {
+        let mut count = 0;
+        for range in ranges.iter().rev() {
+            // replace_range guarda un paso de deshacer por aparición; para
+            // «reemplazar todo» se conserva el primero y se fusionan el resto.
+            let undo_len = self.undo.len();
+            if self.replace_range(range.clone(), replacement) {
+                count += 1;
+                if count > 1 && self.undo.len() > undo_len {
+                    self.undo.pop();
+                }
+            }
+        }
+        count
+    }
+    fn apply_semantic(&mut self, mutate: impl FnOnce(&mut Page) -> u16, kind: u8) -> bool {
+        if self.page.sel.is_empty() {
+            return false;
+        }
+        let old = self.page.clone();
+        let id = mutate(&mut self.page);
+        if id == 0 {
+            self.page = old;
+            return false;
+        }
+        for style in &mut self.page.styles[self.page.sel.clone()] {
+            match kind {
+                0 => {
+                    style.link = id;
+                    style.flags |= U;
+                    style.color = BLUE;
+                }
+                1 => style.bookmark = id,
+                2 => {
+                    style.footnote = id;
+                    style.flags = (style.flags & !SUB) | SUP;
+                }
+                _ => {
+                    style.comment = id;
+                    style.flags |= MARK;
+                }
+            }
+        }
+        self.page.refresh();
+        self.remember(old);
+        true
+    }
+    pub fn apply_link(&mut self, href: &str) -> bool {
+        if !valid_link(href) {
+            return false;
+        }
+        let href = href.trim().to_owned();
+        self.apply_semantic(
+            |page| {
+                page.links.push(href);
+                page.links.len().min(u16::MAX as usize) as u16
+            },
+            0,
+        )
+    }
+    pub fn apply_bookmark(&mut self, name: &str) -> bool {
+        if !valid_anchor(name) {
+            return false;
+        }
+        let name = name.trim().to_owned();
+        self.apply_semantic(
+            |page| {
+                page.bookmarks.push(name);
+                page.bookmarks.len().min(u16::MAX as usize) as u16
+            },
+            1,
+        )
+    }
+    pub fn apply_footnote(&mut self, note: &str) -> bool {
+        if note.trim().is_empty() {
+            return false;
+        }
+        let note = note.trim().to_owned();
+        self.apply_semantic(
+            |page| {
+                page.footnotes.push(note);
+                page.footnotes.len().min(u16::MAX as usize) as u16
+            },
+            2,
+        )
+    }
+    pub fn apply_comment(&mut self, id: &str) -> bool {
+        if id.trim().is_empty() {
+            return false;
+        }
+        let id = id.trim().to_owned();
+        self.apply_semantic(
+            |page| {
+                page.comments.push(id);
+                page.comments.len().min(u16::MAX as usize) as u16
+            },
+            3,
+        )
+    }
+    pub fn remove_comment(&mut self, id: &str) -> bool {
+        let Some(index) = self.page.comments.iter().position(|value| value == id) else {
+            return false;
+        };
+        let marker = (index + 1) as u16;
+        let old = self.page.clone();
+        let mut changed = false;
+        for style in &mut self.page.styles {
+            if style.comment == marker {
+                style.comment = 0;
+                changed = true;
+            }
+        }
+        if changed {
+            self.remember(old);
+            self.spell_cache = None;
+            self.height_cache = None;
+        }
+        changed
+    }
+    pub fn footnotes(&self) -> Vec<String> {
+        self.page.footnotes.clone()
+    }
+    pub fn insert_at_cursor(&mut self, text: &str) {
+        let at = self.page.sel.end;
+        self.replace_range(at..at, text);
+    }
+    pub fn tracked_counts(&self) -> (usize, usize) {
+        (
+            self.page.styles.iter().filter(|s| s.change == 1).count(),
+            self.page.styles.iter().filter(|s| s.change == 2).count(),
+        )
+    }
+    pub fn resolve_changes(&mut self, accept: bool) -> bool {
+        if self.tracked_counts() == (0, 0) {
+            return false;
+        }
+        let old = self.page.clone();
+        let mut chars = Vec::new();
+        let mut styles = Vec::new();
+        for (ch, style) in self.page.text.chars().zip(self.page.styles.iter().copied()) {
+            let keep = match (style.change, accept) {
+                (1, true) | (2, false) | (0, _) => true,
+                _ => false,
+            };
+            if keep {
+                chars.push(ch);
+                styles.push(Style { change: 0, ..style });
+            }
+        }
+        self.page.text = chars.into_iter().collect();
+        self.page.styles = styles;
+        self.page.sel = self.page.sel.start.min(self.page.styles.len())
+            ..self.page.sel.end.min(self.page.styles.len());
+        self.page.refresh();
+        self.remember(old);
+        self.spell_cache = None;
+        self.height_cache = None;
+        true
     }
     pub fn focused(&self, ui: &egui::Ui) -> bool {
         ui.memory(|m| m.has_focus(self.id))
@@ -1143,6 +1553,7 @@ impl Editor {
             marks: &marks,
             typing: p.typing,
             before: None,
+            track: self.track_changes,
         };
         let mut layouter = |ui: &egui::Ui, s: &str, w: f32| {
             let mut galley =
@@ -1165,13 +1576,11 @@ impl Editor {
             .margin(0)
             .layouter(&mut layouter)
             .show(ui);
-        let old = buf.before.map(|(text, styles)| Page {
-            text,
-            styles,
-            sel: p.sel.clone(),
-            typing: p.typing,
-            modified: p.modified,
-            align: p.align,
+        let old = buf.before.map(|(text, styles)| {
+            let mut old = p.clone();
+            old.text = text;
+            old.styles = styles;
+            old
         });
         p.styles = marks.into_inner();
         if let Some(cursor) = output.cursor_range {
@@ -1223,7 +1632,7 @@ mod tests {
         e.apply(Action::Toggle(SUP));
         e.apply(Action::Align(Alignment::Center));
         let html = e.html();
-        assert!(html.contains(r#"<h3 style="text-align:center">"#));
+        assert!(html.contains(r#"<h3 id="musica-y-cafe" style="text-align:center">"#), "{html}");
         assert!(html.contains("line-height:1.75"));
         assert!(html.contains("Liberation Serif"));
         assert!(html.contains("<sup>"));

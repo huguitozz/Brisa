@@ -1,7 +1,10 @@
-//! Sondeo en segundo plano. La cuenta de cada descarga queda fijada al iniciarla.
+//! Planificador de correo: sincronización IMAP, envíos programados,
+//! pospuestos y recordatorios. El trabajo de red va en segundo plano.
+
 use anyhow::Result;
 use eframe::egui;
 use rusqlite::Connection;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -10,41 +13,74 @@ use std::{
 };
 
 const INTERVAL: Duration = Duration::from_secs(120);
-type Report = Result<(u64, u64)>;
+type Report = Result<Value>;
+
 struct Job {
     user: String,
+    kind: JobKind,
     rx: mpsc::Receiver<Report>,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Sync,
+    Send(i64),
+}
+
 #[derive(Default)]
 pub struct Scheduler {
     next: BTreeMap<String, Instant>,
     pub status: BTreeMap<String, String>,
     job: Option<Job>,
     scan: Option<Instant>,
+    due_scan: Option<Instant>,
+    pub events: Vec<Value>,
 }
+
 impl Scheduler {
     pub fn refresh(&mut self, me: &str) {
-        if self.job.as_ref().is_some_and(|j| j.user == me) {
+        if me == "*" {
+            self.next.clear();
+            self.scan = None;
+            return;
+        }
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.user == me && job.kind == JobKind::Sync)
+        {
             return;
         }
         self.next.remove(me);
         self.scan = None;
     }
+
     fn due(&self, accounts: &[String], now: Instant) -> Option<String> {
         accounts
             .iter()
-            .filter(|a| self.next.get(*a).is_none_or(|t| *t <= now))
-            .min_by_key(|a| self.next.get(*a))
+            .filter(|account| self.next.get(*account).is_none_or(|time| *time <= now))
+            .min_by_key(|account| self.next.get(*account))
             .cloned()
     }
-    fn finish(&mut self, user: String, report: Report, now: Instant) -> bool {
-        self.next.insert(user.clone(), now + INTERVAL);
-        let mut dirty = false;
-        let message = match report {
-            Ok((count, skipped)) => {
-                dirty = count > 0;
+
+    fn finish(&mut self, user: String, kind: JobKind, report: Report, now: Instant) -> bool {
+        if kind == JobKind::Sync {
+            self.next.insert(user.clone(), now + INTERVAL);
+        }
+        self.scan = None;
+        match report {
+            Ok(value) => {
+                let changed = value["changed"].as_u64().unwrap_or_default();
+                let count = value["count"].as_u64().unwrap_or_default();
+                let skipped = value["skipped"].as_u64().unwrap_or_default();
+                let errors = value["errors"].as_array().map(Vec::len).unwrap_or_default();
+                if let Some(notifications) = value["notifications"].as_array() {
+                    self.events.extend(notifications.iter().cloned());
+                }
                 let time = chrono::Local::now().format("%H:%M").to_string();
-                if skipped > 0 {
+                let message = if errors > 0 {
+                    format!("{time} · {errors} carpetas con error")
+                } else if skipped > 0 {
                     format!("{time} · {skipped} omitidos")
                 } else if count == 1 {
                     format!("{time} · 1 nuevo")
@@ -52,22 +88,80 @@ impl Scheduler {
                     format!("{time} · {count} nuevos")
                 } else {
                     format!("Al día · {time}")
-                }
+                };
+                self.status.insert(user, message);
+                changed > 0 || matches!(kind, JobKind::Send(_))
             }
-            Err(_) => "Error IMAP · reintento en 2 min".into(),
-        };
-        self.status.insert(user, message);
-        self.scan = None;
-        dirty
+            Err(error) => {
+                self.status.insert(
+                    user,
+                    if matches!(kind, JobKind::Send(_)) {
+                        format!("No se pudo enviar: {error}")
+                    } else {
+                        "Error IMAP · reintento en 2 min".into()
+                    },
+                );
+                matches!(kind, JobKind::Send(_))
+            }
+        }
     }
+
+    fn accounts(db: &Connection) -> Vec<String> {
+        let Ok(mut stmt) = db.prepare("SELECT email FROM profiles") else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter(|account| crate::imap::enabled(account))
+            .collect()
+    }
+
+    fn spawn(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        user: String,
+        kind: JobKind,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(Job {
+            user: user.clone(),
+            kind,
+            rx,
+        });
+        if kind == JobKind::Sync {
+            self.status.insert(user.clone(), "Sincronizando…".into());
+        }
+        let path = path.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Report {
+                let conn = Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                )?;
+                conn.busy_timeout(Duration::from_secs(8))?;
+                crate::mail::init(&conn)?;
+                match kind {
+                    JobKind::Sync => crate::imap::sync(&conn, &user),
+                    JobKind::Send(id) => crate::mail::send_stored(&conn, id),
+                }
+            })();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context, db: &Connection, path: &Path) -> bool {
         let now = Instant::now();
         let mut dirty = false;
         if let Some(job) = self.job.take() {
             let result = match job.rx.try_recv() {
-                Ok(r) => r,
+                Ok(result) => result,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("Descarga interrumpida"))
+                    Err(anyhow::anyhow!("Trabajo de correo interrumpido"))
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.job = Some(job);
@@ -75,51 +169,48 @@ impl Scheduler {
                     return false;
                 }
             };
-            dirty = self.finish(job.user, result, now);
+            dirty = self.finish(job.user, job.kind, result, now);
         }
-        if let Some(at) = self.scan.filter(|t| *t > now) {
+
+        // Pospuestos, recordatorios y envíos vencidos se revisan cada 5 s.
+        if self.due_scan.is_none_or(|time| time <= now) {
+            self.due_scan = Some(now + Duration::from_secs(5));
+            if let Ok(due) = crate::mail::process_due(db) {
+                if let Some(events) = due["events"].as_array() {
+                    if !events.is_empty() {
+                        dirty = true;
+                        self.events.extend(events.iter().cloned());
+                    }
+                }
+                if self.job.is_none() {
+                    if let Some(id) = due["scheduled"]
+                        .as_array()
+                        .and_then(|items| items.first())
+                        .and_then(Value::as_i64)
+                    {
+                        let owner = db
+                            .query_row("SELECT owner FROM messages WHERE id=?", [id], |r| {
+                                r.get::<_, String>(0)
+                            })
+                            .unwrap_or_default();
+                        self.spawn(ctx, path, owner, JobKind::Send(id));
+                        return dirty;
+                    }
+                }
+            }
+        }
+
+        if let Some(at) = self.scan.filter(|time| *time > now) {
             ctx.request_repaint_after(at - now);
             return dirty;
         }
-        let list = (|| -> Result<Vec<String>> {
-            let mut stmt = db.prepare("SELECT email FROM profiles")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })()
-        .unwrap_or_default();
-        let accounts: Vec<_> = list
-            .into_iter()
-            .filter(|a| crate::imap::enabled(a))
-            .collect();
+        let accounts = Self::accounts(db);
         if let Some(user) = self.due(&accounts, now) {
-            let (tx, rx) = mpsc::channel();
-            self.status.insert(user.clone(), "Sincronizando…".into());
-            self.job = Some(Job {
-                user: user.clone(),
-                rx,
-            });
-            let path = path.to_owned();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let result = (|| -> Report {
-                    let conn = Connection::open_with_flags(
-                        path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-                    )?;
-                    conn.busy_timeout(Duration::from_secs(8))?;
-                    let r = crate::imap::sync(&conn, &user)?;
-                    Ok((
-                        r["count"].as_u64().unwrap_or(0),
-                        r["skipped"].as_u64().unwrap_or(0),
-                    ))
-                })();
-                let _ = tx.send(result);
-                ctx.request_repaint();
-            });
+            self.spawn(ctx, path, user, JobKind::Sync);
         } else {
             let at = accounts
                 .iter()
-                .filter_map(|a| self.next.get(a))
+                .filter_map(|account| self.next.get(account))
                 .min()
                 .copied()
                 .unwrap_or(now + INTERVAL);
@@ -129,17 +220,28 @@ impl Scheduler {
         dirty
     }
 }
+
 #[test]
 fn periodicidad_y_reintento() {
-    let mut s = Scheduler::default();
+    let mut scheduler = Scheduler::default();
     let now = Instant::now();
     let accounts = vec!["a".into(), "b".into()];
-    assert_eq!(s.due(&accounts, now).as_deref(), Some("a"));
-    assert!(s.finish("a".into(), Ok((2, 0)), now));
-    assert_eq!(s.due(&accounts, now).as_deref(), Some("b"));
-    assert!(!s.finish("b".into(), Err(anyhow::anyhow!("sin red")), now));
-    assert!(s.due(&accounts, now + Duration::from_secs(119)).is_none());
-    assert!(s.due(&accounts, now + INTERVAL).is_some());
-    s.refresh("b");
-    assert_eq!(s.due(&accounts, now).as_deref(), Some("b"));
+    assert_eq!(scheduler.due(&accounts, now).as_deref(), Some("a"));
+    assert!(scheduler.finish(
+        "a".into(),
+        JobKind::Sync,
+        Ok(serde_json::json!({"count":2,"changed":2,"skipped":0,"errors":[],"notifications":[]})),
+        now
+    ));
+    assert_eq!(scheduler.due(&accounts, now).as_deref(), Some("b"));
+    assert!(!scheduler.finish(
+        "b".into(),
+        JobKind::Sync,
+        Err(anyhow::anyhow!("sin red")),
+        now
+    ));
+    assert!(scheduler.due(&accounts, now + Duration::from_secs(119)).is_none());
+    assert!(scheduler.due(&accounts, now + INTERVAL).is_some());
+    scheduler.refresh("b");
+    assert_eq!(scheduler.due(&accounts, now).as_deref(), Some("b"));
 }

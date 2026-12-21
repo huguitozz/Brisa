@@ -2,22 +2,47 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.5.1
+## Descargar Brisa 1.6.0
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.1/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.1/brisa_1.5.1_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.5.1_amd64.deb` desde Descargas. |
-| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.1/brisa-1.5.1-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
+| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.6.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.6.0/brisa_1.6.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.6.0_amd64.deb` desde Descargas. |
+| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.6.0/brisa-1.6.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.5.1/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3, GTK 3, libappindicator, D-Bus, libxdo y un entorno gráfico con OpenGL. El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
 
-## Novedades en desarrollo
+## Novedades de la versión 1.6.0
 
-- **Buscador de correo con filtros**: busca en esta vista o en todas las carpetas (sin la papelera), limita el texto a remitente, asunto, cuerpo o adjuntos, filtra por fecha (hoy, 7 o 30 días, este año), destacados y mensajes con adjuntos, y ordena por fecha, remitente o asunto. Admite operadores como `de:`, `asunto:`, `etiqueta:`, `con:adjunto`, `sin:leer`, `es:destacado` y `despues:2026-01-01`, frases entre comillas y búsqueda sin acentos. La selección de mensajes se conserva al filtrar.
-- **Documentos paginados**: el editor muestra hojas A4 separadas con su número de página, como saldrán al exportar, en vez de una hoja infinita. El texto fluye de página en página, hay **Salto de página** manual (se respeta en PDF y DOCX), zoom de la hoja y contador de páginas y tiempo de lectura.
-- **Corrector ortográfico sin conexión**: subraya las palabras no reconocidas y ofrece sugerencias e ignorar por documento. El panel **Corrector** permite poner el idioma de cada documento: español, English, català, euskara, français o Deutsch. Los diccionarios Hunspell van incluidos (ver `dicts/README.md` para fuentes y licencias).
-- **Plantillas con estructura**: Apuntes, Proyecto y Reunión traen ahora datos iniciales, secciones completas, tablas de seguimiento y tareas marcables, no solo un título y dos encabezados.
+La versión 1.6.0 aplica los tres bloques completos: correo, documentos y general.
+
+### Correo
+
+- **Sincronización IMAP bidireccional**: Brisa descubre las carpetas del servidor (Recibidos, Enviados, Borradores, Archivados, Spam, Papelera y personalizadas), refleja leído/destacado/respondido/etiquetas y sube movimientos, borrados, borradores y enviados. La primera pasada importa hasta 500 mensajes recientes por carpeta y las siguientes hasta 1000 nuevos por carpeta; se omiten mensajes de más de 12 MiB. Los cambios sin conexión quedan en una cola local y se reintentan.
+- **Sesión segura y OAuth**: si marcas recordar sesión, la contraseña o los tokens viven solo en el llavero del sistema (Windows Credential Manager o Secret Service en Linux), nunca en SQLite. OAuth 2.0 con PKCE está disponible para Gmail, Microsoft y Yahoo/AOL, pero Brisa no incluye Client IDs ajenos: registra tu propia aplicación de escritorio y pega su Client ID público. Outlook/Hotmail/Live/Microsoft 365 vuelven como proveedor con ese requisito.
+- **Redacción completa**: Para/CC/CCO, responder, responder a todos y reenviar, firma, nombre visible, Reply-To, contactos con autocompletado, plantillas de correo, formato sencillo, vista previa y autoguardado de borradores.
+- **Organización**: hilos agrupados, bandeja unificada de todas las cuentas, etiquetas, búsquedas guardadas, reglas por remitente/destinatario/asunto/cuerpo/etiqueta/adjuntos, posponer, recordatorio si no responden, enviar más tarde y deshacer envío.
+- **Escritorio y atajos**: notificaciones del sistema, icono en la bandeja con contador de no leídos, cerrar a la bandeja y atajos (C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R/A/F responder/responder a todos/reenviar, Supr papelera, Ctrl+K buscar). En Linux, bandeja y llavero pueden requerir GTK/libappindicator y un servicio Secret Service como GNOME Keyring o KWallet.
+- **Seguridad visible**: avisos de autenticación SPF/DKIM/DMARC, Reply-To en otro dominio, remitentes que imitan marcas, urgencia con enlaces/adjuntos, punycode y adjuntos peligrosos o con doble extensión. Vista previa segura de imágenes, texto, ZIP y EML sin ejecutar el adjunto; remitentes de confianza pueden cargar imágenes externas automáticamente. Exportación del mensaje como `.eml`. No incluye PGP.
+- Se mantiene el **buscador con filtros y operadores** ya publicado en desarrollo: ámbito, campo, fecha, destacados, adjuntos, orden, frases entre comillas y búsqueda sin acentos.
+
+### Documentos
+
+- **Editor paginado completo**: hojas separadas con tamaño A4/A5/Carta/Oficio, orientación, márgenes, encabezado/pie con `{page}`, `{pages}`, `{title}` y `{date}`, numeración arábiga/romana/alfabética y secciones con su propia configuración. El texto fluye entre páginas; la paginación en pantalla es aproximada respecto al PDF final.
+- **Buscar/reemplazar y esquema**: mayúsculas, palabra completa y regex en bloques de texto; sustitución literal en tareas y tablas. Esquema por encabezados, índice automático enlazado, enlaces, marcadores, notas al pie, referencias y bibliografía.
+- **Comentarios y cambios**: comentarios con respuestas y resolución, control de cambios al teclear, aceptar/rechazar todo y comparación de versiones por líneas desde el historial (50 revisiones por documento).
+- **Corrector ampliado**: ortografía sin conexión en español, inglés, catalán, euskera, francés y alemán, diccionario personal global, ignorar por documento y gramática básica (dobles espacios, puntuación, palabra repetida, mayúscula inicial, paréntesis/comillas desbalanceados).
+- **Tablas e imágenes**: celdas combinadas con rowspan/colspan, pie de foto y recorte porcentual de imágenes.
+- **Biblioteca**: carpetas, etiquetas, búsqueda en todo el texto con índice FTS5, ordenación, propiedades, duplicar, plantillas personalizadas, selección múltiple y exportación múltiple, papelera con borrado permanente confirmado.
+- **Formatos**: exporta e importa DOCX, ODT y Markdown además de PDF, HTML y TXT. El PDF incrusta las fuentes TrueType usadas con texto buscable y enlaces externos; al incrustar la fuente completa, algunos PDF pueden crecer. DOCX conserva página/secciones, encabezado/pie, enlaces, notas, comentarios, cambios y tablas combinadas con aproximaciones al importar; ODT/Markdown conservan estructura y contenido, pero no toda la configuración de página ni comentarios/referencias.
+
+### General
+
+- **Copia cifrada y restauración**: copia con contraseña (Argon2id + XChaCha20-Poly1305) y restauración preparada que se aplica al reiniciar, validando integridad y guardando la base anterior como copia previa. La copia sin cifrar sigue disponible; trátala como tus datos.
+- **Recuperación y mantenimiento**: aviso si Brisa se cerró de forma inesperada, registro local corto sin credenciales ni contenido, comprobación de integridad, poda de historial, reconstrucción de índices FTS5 y compactación de la base.
+- **Actualizaciones**: comprobación manual contra las releases de GitHub y descarga del asset de tu plataforma en el navegador. No se instala automáticamente; verifica firma o suma cuando la release la publique. El instalador firmado depende del proceso de publicación, no de la app.
+- **Accesibilidad e idiomas**: escala de interfaz 80–160 %, contraste alto, atajos globales (Ctrl+1 correo, Ctrl+2 documentos, Ctrl+F buscar, Ctrl+, configuración, Ctrl+S guardar, F1 ayuda) e idioma de interfaz español/català/English en cabecera y configuración; el resto de pantallas sigue en español de momento.
+- Índices FTS5 para documentos y correo, pensados para bibliotecas y buzones grandes.
 
 ## Novedades de la versión 1.5.1
 
@@ -72,34 +97,34 @@ Escribe tu dirección y pulsa **Continuar**. Brisa detecta el proveedor por el d
 - **Gmail, Yahoo, AOL e iCloud** usan contraseñas de aplicación cuando la cuenta las admite.
 - **GMX, mail.com y otros proveedores compatibles** requieren acceso IMAP y SMTP habilitado.
 - **Configuración manual** permite indicar los servidores IMAP y SMTP de cualquier proveedor que admita contraseña de aplicación.
-- **Outlook, Hotmail, Live y Microsoft 365 no están disponibles**: requieren OAuth y no hay un Client ID de Microsoft Entra incluido.
+- **Outlook, Hotmail, Live y Microsoft 365** usan OAuth: registra tu propia aplicación de escritorio en Microsoft Entra y pega su Client ID público; Brisa no incluye Client IDs ajenos ni secretos.
 
 Consulta la [guía de configuración por proveedor y migración](Guia-Brisa.txt) antes de conectar tu cuenta.
 
 ## Cómo se actualiza la bandeja
 
-1. La primera conexión de cada cuenta importa hasta los **100 mensajes más recientes** de INBOX.
-2. Mientras Brisa esté abierta y conectada, revisa el correo **cada dos minutos**. También puedes pulsar **Actualizar**.
-3. Al volver a abrir Brisa, pulsa **Conectar cuenta**. Brisa recuerda el último identificador procesado y recupera todos los mensajes nuevos, aunque superen los 100. Las credenciales solo duran la sesión.
+1. La primera conexión descubre las carpetas del servidor e importa hasta **500 mensajes recientes por carpeta**.
+2. Mientras Brisa esté abierta y conectada, revisa el correo **cada dos minutos** y sube los cambios locales pendientes. También puedes pulsar **Actualizar**.
+3. Si recordaste la sesión, las credenciales se recuperan del llavero del sistema; si no, pulsa **Conectar cuenta** al volver a abrir Brisa.
 
-Se omiten los mensajes de más de 12 MiB. El estado de lectura se importa al recibir el correo. Los cambios de lectura, las etiquetas y el borrado se quedan en el equipo. La aplicación no replica otras carpetas del servidor.
+Se omiten los mensajes de más de 12 MiB. Leído, destacado, respondido, etiquetas, movimientos, borradores, enviados y borrados se sincronizan por IMAP; sin conexión quedan en cola local con reintentos.
 
 ## Documentos y datos
 
-El editor funciona sin conexión, conserva versiones y exporta a DOCX, HTML, TXT y PDF con formato. Las tablas de Word admiten celdas simples. El PDF utiliza fuentes estándar y sustituye los caracteres que quedan fuera de WinAnsi. El formato complejo de los documentos importados puede variar. Conserva los originales. Puedes alternar el modo claro y oscuro y gestionar la cuenta y las copias desde **Configuración**.
+El editor funciona sin conexión, conserva 50 versiones por documento y exporta/importa DOCX, ODT y Markdown además de PDF, HTML y TXT. El PDF incrusta las fuentes TrueType usadas y mantiene texto buscable y enlaces externos. El formato complejo importado puede variar; conserva los originales. Desde **Configuración** gestionas apariencia, idioma, escala, contraste, cuenta, copias cifradas o sin cifrar, restauración, registro, mantenimiento y actualizaciones.
 
-Usa **Configuración > Crear copia de seguridad** antes de actualizar y cierra Brisa al instalar. Los perfiles comparten la base local. Tanto esta como las copias contienen mensajes y documentos sin cifrar. La desinstalación conserva tus datos.
+Usa **Configuración** para crear una copia cifrada con contraseña antes de actualizar y cierra Brisa al instalar. La base local y la copia sin cifrar contienen mensajes y documentos sin cifrar; las credenciales recordadas viven en el llavero del sistema, no en la base. La desinstalación conserva tus datos.
 
 | Sistema | Base de datos |
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\Brisa\datos\brisa.sqlite` |
 | Linux | `$XDG_DATA_HOME/brisa/brisa.sqlite` o `~/.local/share/brisa/brisa.sqlite` |
 
-[Descargas de la versión anterior (1.5.0)](downloads/v1.5.0)
+[Descargas de la versión anterior (1.5.1)](downloads/v1.5.1)
 
 ## Compilar
 
-Usa Rust 1.88 o posterior con Cargo y un compilador de C. En Linux instala también pkg-config y las cabeceras de OpenSSL.
+Usa Rust 1.88 o posterior con Cargo y un compilador de C. En Linux instala también pkg-config, OpenSSL, GTK 3, libappindicator y D-Bus (por ejemplo `libgtk-3-dev libappindicator3-dev libdbus-1-dev libxdo-dev libssl-dev` en Debian/Ubuntu), necesarios para la bandeja del sistema y el llavero Secret Service.
 
 ```sh
 cargo test --locked

@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Gmail,
+    Microsoft,
     Yahoo,
     Apple,
     Gmx,
@@ -9,14 +10,20 @@ pub enum Provider {
     Manual,
 }
 use Provider::*;
-pub const OPTIONS: [Provider; 7] = [Gmail, Yahoo, Apple, Gmx, Mail, Aol, Manual];
+pub const OPTIONS: [Provider; 8] = [Gmail, Microsoft, Yahoo, Apple, Gmx, Mail, Aol, Manual];
 impl Provider {
     pub fn detect(input: &str) -> Self {
         let Some((_, domain)) = input.trim().rsplit_once('@') else {
             return Manual;
         };
-        match domain.to_ascii_lowercase().as_str() {
+        let domain = domain.to_ascii_lowercase();
+        if domain.ends_with(".onmicrosoft.com") {
+            return Microsoft;
+        }
+        match domain.as_str() {
             "gmail.com" | "googlemail.com" => Gmail,
+            "outlook.com" | "outlook.es" | "hotmail.com" | "hotmail.es" | "live.com"
+            | "live.es" | "msn.com" => Microsoft,
             "yahoo.com" | "yahoo.es" | "yahoo.co.uk" | "yahoo.de" | "yahoo.fr" | "yahoo.it"
             | "yahoo.com.mx" | "yahoo.com.ar" | "yahoo.com.br" | "yahoo.ca" | "ymail.com"
             | "rocketmail.com" => Yahoo,
@@ -30,6 +37,7 @@ impl Provider {
     pub fn name(self) -> &'static str {
         match self {
             Gmail => "Gmail",
+            Microsoft => "Outlook / Microsoft 365",
             Yahoo => "Yahoo Mail",
             Apple => "iCloud Mail",
             Gmx => "GMX",
@@ -41,6 +49,7 @@ impl Provider {
     pub fn servers(self) -> (&'static str, &'static str, u16) {
         match self {
             Gmail => ("imap.gmail.com", "smtp.gmail.com", 465),
+            Microsoft => ("outlook.office365.com", "smtp.office365.com", 587),
             Yahoo => ("imap.mail.yahoo.com", "smtp.mail.yahoo.com", 465),
             Apple => ("imap.mail.me.com", "smtp.mail.me.com", 587),
             Gmx => ("imap.gmx.com", "mail.gmx.com", 587),
@@ -49,11 +58,37 @@ impl Provider {
             Manual => ("", "", 465),
         }
     }
+    /// URLs y permisos OAuth conocidos. El Client ID siempre lo aporta el
+    /// usuario: Brisa no distribuye identificadores de aplicaciones ajenas.
+    pub fn oauth(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Gmail => Some((
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://oauth2.googleapis.com/token",
+                "https://mail.google.com/",
+            )),
+            Microsoft => Some((
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+            )),
+            Yahoo | Aol => Some((
+                "https://api.login.yahoo.com/oauth2/request_auth",
+                "https://api.login.yahoo.com/oauth2/get_token",
+                "mail-w",
+            )),
+            _ => None,
+        }
+    }
     pub fn help(self) -> (&'static str, &'static str) {
         match self {
             Gmail => (
-                "Activa la verificación en dos pasos de Google y genera una contraseña de aplicación para Brisa. Si tu cuenta no ofrece esta opción, usa el modo sin conexión.",
+                "Usa una contraseña de aplicación de Google o OAuth con el Client ID público de tu propia aplicación de escritorio.",
                 "https://myaccount.google.com/apppasswords",
+            ),
+            Microsoft => (
+                "Outlook y Microsoft 365 usan OAuth. Registra una aplicación de escritorio en Microsoft Entra, permite cuentas personales y de cualquier organización, añade http://localhost como retorno y pega aquí su Client ID público. No hace falta ningún secreto.",
+                "https://entra.microsoft.com/",
             ),
             Yahoo => (
                 "En Seguridad de la cuenta de Yahoo, genera una contraseña de aplicación para Brisa y pégala aquí.",
@@ -86,9 +121,9 @@ impl Provider {
 fn detecta_dominios() {
     for (s, p) in [
         ("Yo@GMAIL.COM ", Gmail),
-        ("x@hotmail.es", Manual),
-        ("a@live.com", Manual),
-        ("a@empresa.onmicrosoft.com", Manual),
+        ("x@hotmail.es", Microsoft),
+        ("a@live.com", Microsoft),
+        ("a@empresa.onmicrosoft.com", Microsoft),
         ("x@yahoo.es", Yahoo),
         ("x@me.com", Apple),
         ("x@aol.com", Aol),

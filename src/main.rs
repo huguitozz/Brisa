@@ -1,9 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod account;
+mod desktop;
 mod docs;
 mod canvas;
+mod convert;
 mod mailview;
 mod editor;
 mod fonts;
+mod general;
 mod imap;
 mod inbox;
 mod library;
@@ -63,6 +67,7 @@ fn open(path: &Path) -> Result<Connection> {
     let tx = db.unchecked_transaction()?;
     docs::init(&tx)?;
     mail::init(&tx)?;
+    general::init(&tx)?;
     tx.commit()?;
     Ok(db)
 }
@@ -74,7 +79,10 @@ fn api(db: &Connection, path: &str, body: Option<Value>) -> Result<Value> {
     }
 
     let run = |conn: &Connection| {
-        if path.starts_with("/api/docs") || path.starts_with("/api/history/") {
+        if path.starts_with("/api/docs") || path.starts_with("/api/history/")
+            || path.starts_with("/api/doc-templates")
+            || path.starts_with("/api/personal-dict")
+        {
             docs::handle(conn, path, body.as_ref())
         } else {
             mail::handle(conn, path, body.as_ref())
@@ -107,12 +115,24 @@ struct Brisa {
     setup: Option<setup::Setup>,
     has_account: bool,
     scheduler: sync::Scheduler,
+    desktop: desktop::Desktop,
+    quit_requested: bool,
+    last_title: String,
     mail: inbox::Inbox,
     docs: library::Library,
     is_docs: bool,
     settings_open: bool,
     search: String,
     notice: String,
+    language: String,
+    scale: f32,
+    contrast: bool,
+    backup_password: String,
+    restore_password: String,
+    log_open: bool,
+    help_open: bool,
+    update_rx: Option<std::sync::mpsc::Receiver<Result<Option<general::UpdateInfo>, String>>>,
+    update_info: Option<general::UpdateInfo>,
 }
 
 fn theme(ctx: &egui::Context) {
@@ -134,7 +154,13 @@ impl Brisa {
                     .color(look::ink()),
             );
             ui.add_space(12.);
-            for (docs, name) in [(false, "Correo"), (true, "Documentos")] {
+            for (docs, name) in [(false, general::tr(&self.language, "mail")), (true, general::tr(&self.language, "docs"))] {
+                let name = if !docs && self.mail.unread_total > 0 {
+                    format!("{name} ({})", self.mail.unread_total)
+                } else {
+                    name.to_owned()
+                };
+                let name = name.as_str();
                 let active = docs == self.is_docs;
                 let progress =
                     ui.ctx()
@@ -164,12 +190,18 @@ impl Brisa {
             ui.add_space(8.);
             let width = (ui.available_width() - 330.).clamp(110., 550.);
             let hint = if self.is_docs {
-                "Buscar documentos"
+                general::tr(&self.language, "search_docs")
             } else {
-                "Buscar en el correo"
+                general::tr(&self.language, "search_mail")
             };
+            let search_id = egui::Id::new("buscador_principal");
+            if self.mail.focus_search_request {
+                self.mail.focus_search_request = false;
+                ui.ctx().memory_mut(|memory| memory.request_focus(search_id));
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
+                    .id(search_id)
                     .hint_text(hint)
                     .desired_width(width)
                     .margin(egui::Margin::symmetric(12, 9)),
@@ -181,7 +213,7 @@ impl Brisa {
                 if ui
                     .add_sized(
                         [128., 36.],
-                        egui::Button::new("Configuración").corner_radius(10),
+                        egui::Button::new(general::tr(&self.language, "settings")).corner_radius(10),
                     )
                     .on_hover_text("Apariencia, cuenta, datos y editor")
                     .clicked()
@@ -196,109 +228,335 @@ impl Brisa {
             return;
         }
         let mut open = true;
-        let mut make_backup = false;
+        let mut action = "";
         let mut connect = None;
         let account: String = self
             .db
             .query_row("SELECT me FROM active_profile WHERE id=1", [], |r| r.get(0))
             .unwrap_or_default();
-        egui::Window::new("Configuración")
+        let dir = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        egui::Window::new(general::tr(&self.language, "settings"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(480.)
+            .resizable(true)
+            .default_width(540.)
             .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("APARIENCIA")
-                        .size(11.)
-                        .strong()
-                        .color(look::muted()),
-                );
-                ui.add_space(2.);
-                look::switch(ui, &self.db);
-                ui.add_space(10.);
-                ui.separator();
-                ui.add_space(8.);
-                ui.label(
-                    RichText::new("CUENTA Y CORREO")
-                        .size(11.)
-                        .strong()
-                        .color(look::muted()),
-                );
-                if account.is_empty() {
-                    ui.label("Todavía no hay una cuenta activa.");
-                } else {
-                    ui.label(format!("Cuenta activa: {account}"));
-                }
-                ui.label(
-                    RichText::new(
-                        "Puedes añadir otro buzón o conectar una cuenta de correo. Las contraseñas solo se conservan durante esta sesión.",
-                    )
-                    .small()
-                    .color(look::muted()),
-                );
-                if ui.button("Añadir o conectar correo").clicked() {
-                    connect = Some(account.clone());
-                }
-                ui.add_space(10.);
-                ui.separator();
-                ui.add_space(8.);
-                ui.label(
-                    RichText::new("DATOS Y COPIAS")
-                        .size(11.)
-                        .strong()
-                        .color(look::muted()),
-                );
-                ui.label(
-                    RichText::new(format!("Base local: {}", self.path.display()))
+                egui::ScrollArea::vertical().max_height(640.).show(ui, |ui| {
+                    let heading = |ui: &mut egui::Ui, key: &str, lang: &str| {
+                        ui.label(
+                            RichText::new(general::tr(lang, key))
+                                .size(11.)
+                                .strong()
+                                .color(look::muted()),
+                        );
+                        ui.add_space(2.);
+                    };
+                    heading(ui, "appearance", &self.language.clone());
+                    look::switch(ui, &self.db);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Idioma / Idioma / Language");
+                        for (code, label) in
+                            [("es", "Español"), ("ca", "Català"), ("en", "English")]
+                        {
+                            if ui
+                                .selectable_label(self.language == code, label)
+                                .clicked()
+                            {
+                                self.language = code.into();
+                                let _ = general::set(&self.db, "language", code);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Tamaño de la interfaz");
+                        if ui
+                            .add(egui::Slider::new(&mut self.scale, 0.8..=1.6).suffix("×"))
+                            .changed()
+                        {
+                            let _ =
+                                general::set(&self.db, "scale", &self.scale.to_string());
+                            ctx.set_zoom_factor(self.scale);
+                        }
+                    });
+                    if ui
+                        .checkbox(&mut self.contrast, "Contraste alto")
+                        .changed()
+                    {
+                        look::set_contrast(self.contrast);
+                        let _ = general::set(
+                            &self.db,
+                            "contrast",
+                            if self.contrast { "1" } else { "0" },
+                        );
+                        look::apply(ctx, look::dark());
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Atajos: Ctrl+1 correo · Ctrl+2 documentos · Ctrl+F buscar · Ctrl+, configuración · Ctrl+S guardar · F1 ayuda",
+                        )
                         .small()
                         .color(look::muted()),
-                );
-                ui.label(RichText::new("La base y las copias contienen mensajes y documentos sin cifrar.").small().color(look::muted()));
-                if ui.button("Crear copia de seguridad").clicked() {
-                    make_backup = true;
-                }
-                ui.add_space(10.);
-                ui.separator();
-                ui.add_space(8.);
-                ui.label(
-                    RichText::new("EDITOR Y DOCUMENTOS")
-                        .size(11.)
-                        .strong()
+                    );
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(8.);
+                    heading(ui, "account", &self.language.clone());
+                    if account.is_empty() {
+                        ui.label("Todavía no hay una cuenta activa.");
+                    } else {
+                        ui.label(format!("Cuenta activa: {account}"));
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Puedes añadir otro buzón o conectar una cuenta de correo. Si activas recordar, las credenciales viven en el llavero del sistema, no en la base de Brisa.",
+                        )
+                        .small()
                         .color(look::muted()),
-                );
-                ui.label("El autoguardado está siempre activo: los cambios se guardan solos y no hay que pulsar Guardar.");
-                ui.label(
-                    RichText::new(
-                        "Los documentos se editan en páginas A4 numeradas. El panel Corrector pone el idioma de cada documento (español, English, català, euskara, français o Deutsch) y subraya los errores sin conexión.",
-                    )
-                    .small()
-                    .color(look::muted()),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Arrastra imágenes PNG o JPEG al editor y muévelas libremente con el ratón. Hay {} familias tipográficas incluidas.",
-                        crate::fonts::FACES.len()
-                    ))
-                    .small()
-                    .color(look::muted()),
-                );
+                    );
+                    if ui.button("Añadir o conectar correo").clicked() {
+                        connect = Some(account.clone());
+                    }
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(8.);
+                    heading(ui, "data", &self.language.clone());
+                    ui.label(
+                        RichText::new(format!("Base local: {}", self.path.display()))
+                            .small()
+                            .color(look::muted()),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Copia sin cifrar (.sqlite)").clicked() {
+                            action = "backup";
+                        }
+                        if ui.button("Mantenimiento de la base").clicked() {
+                            action = "maintenance";
+                        }
+                        if ui.button("Ver registro").clicked() {
+                            self.log_open = true;
+                        }
+                    });
+                    ui.add_space(6.);
+                    ui.label(RichText::new("COPIA CIFRADA").size(11.).strong());
+                    ui.label(
+                        RichText::new(
+                            "Argon2id + XChaCha20-Poly1305. La contraseña no se guarda: sin ella la copia no se puede abrir.",
+                        )
+                        .small()
+                        .color(look::muted()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Contraseña");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.backup_password)
+                                .password(true)
+                                .desired_width(220.),
+                        );
+                        if ui.button("Crear copia cifrada").clicked() {
+                            action = "encrypted";
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Contraseña");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.restore_password)
+                                .password(true)
+                                .desired_width(220.),
+                        );
+                        if ui.button("Restaurar copia cifrada…").clicked() {
+                            action = "restore";
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "La restauración se aplica al reiniciar Brisa y la base actual queda guardada como copia previa.",
+                        )
+                        .small()
+                        .color(look::muted()),
+                    );
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(8.);
+                    heading(ui, "general", &self.language.clone());
+                    ui.label(format!("Brisa {}", general::VERSION));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(if self.update_rx.is_some() {
+                                "Comprobando…"
+                            } else {
+                                "Comprobar actualizaciones"
+                            })
+                            .clicked()
+                            && self.update_rx.is_none()
+                        {
+                            action = "update";
+                        }
+                        if let Some(info) = &self.update_info {
+                            ui.label(format!("Nueva versión {}", info.version));
+                            if ui.button("Ver novedades").clicked() {
+                                let _ = webbrowser::open(&info.url);
+                            }
+                            if let (Some(url), Some(name)) =
+                                (&info.asset_url, &info.asset_name)
+                            {
+                                if ui
+                                    .button(format!("Descargar {name}"))
+                                    .on_hover_text(
+                                        "Se abre en el navegador. Instala solo si confías en la release y verifica su firma o suma cuando esté publicada.",
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = webbrowser::open(url);
+                                }
+                            }
+                        }
+                    });
+                    if let Some(info) = &self.update_info {
+                        if !info.notes.trim().is_empty() {
+                            ui.label(
+                                RichText::new(info.notes.chars().take(600).collect::<String>())
+                                    .small()
+                                    .color(look::muted()),
+                            );
+                        }
+                    }
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(8.);
+                    heading(ui, "editor", &self.language.clone());
+                    ui.label("El autoguardado está siempre activo: los cambios se guardan solos y no hay que pulsar Guardar.");
+                    ui.label(
+                        RichText::new(
+                            "Documentos en páginas con tamaño, orientación, márgenes, encabezado y pie configurables. Corrector sin conexión en español, English, català, euskara, français y Deutsch, con diccionario personal.",
+                        )
+                        .small()
+                        .color(look::muted()),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Arrastra imágenes PNG o JPEG al editor. Hay {} familias tipográficas incluidas y se incrustan en el PDF.",
+                            crate::fonts::FACES.len()
+                        ))
+                        .small()
+                        .color(look::muted()),
+                    );
+                });
             });
-        if make_backup {
-            let name = format!(
-                "brisa-{}.sqlite",
-                chrono::Local::now().format("%Y-%m-%d-%H%M%S")
-            );
-            if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
-                self.notice = match self
-                    .flush()
-                    .and_then(|_| backup(&self.db, &self.path, &dest))
+        if self.log_open {
+            let mut log_open = true;
+            egui::Window::new("Registro de Brisa")
+                .open(&mut log_open)
+                .default_width(640.)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Solo eventos de la app: sin credenciales ni contenido de correos o documentos.",
+                        )
+                        .small()
+                        .color(look::muted()),
+                    );
+                    egui::ScrollArea::vertical().max_height(420.).show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(general::read_log(&dir)).monospace().size(12.),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                    if ui.button("Exportar registro").clicked() {
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .set_file_name("brisa-registro.txt")
+                            .save_file()
+                        {
+                            self.notice = match std::fs::write(&dest, general::read_log(&dir)) {
+                                Ok(()) => format!("Registro guardado en {}", dest.display()),
+                                Err(e) => format!("No se pudo guardar el registro. {e}"),
+                            };
+                        }
+                    }
+                });
+            self.log_open = log_open;
+        }
+        match action {
+            "backup" => {
+                let name = format!(
+                    "brisa-{}.sqlite",
+                    chrono::Local::now().format("%Y-%m-%d-%H%M%S")
+                );
+                if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
+                    self.notice = match self
+                        .flush()
+                        .and_then(|_| backup(&self.db, &self.path, &dest))
+                    {
+                        Ok(()) => format!("Copia guardada en {}", dest.display()),
+                        Err(e) => format!("No se pudo guardar la copia. {e}"),
+                    };
+                }
+            }
+            "encrypted" => {
+                let name = format!(
+                    "brisa-{}.brisa-backup",
+                    chrono::Local::now().format("%Y-%m-%d-%H%M%S")
+                );
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("Copia cifrada de Brisa", &["brisa-backup"])
+                    .set_file_name(name)
+                    .save_file()
                 {
-                    Ok(()) => format!("Copia guardada en {}", dest.display()),
-                    Err(e) => format!("No se pudo guardar la copia. {e}"),
+                    let password = std::mem::take(&mut self.backup_password);
+                    self.notice = match self
+                        .flush()
+                        .and_then(|_| general::export_encrypted(&self.db, &dest, &password))
+                    {
+                        Ok(()) => {
+                            general::log_event(&dir, "Copia cifrada creada");
+                            format!("Copia cifrada guardada en {}", dest.display())
+                        }
+                        Err(e) => format!("No se pudo crear la copia cifrada. {e}"),
+                    };
+                }
+            }
+            "restore" => {
+                if let Some(source) = rfd::FileDialog::new()
+                    .add_filter("Copia cifrada de Brisa", &["brisa-backup"])
+                    .pick_file()
+                {
+                    let password = std::mem::take(&mut self.restore_password);
+                    self.notice = match self
+                        .flush()
+                        .and_then(|_| general::stage_restore(&dir, &source, &password))
+                    {
+                        Ok(_) => {
+                            "Restauración preparada. Reinicia Brisa para aplicarla; la base actual quedará guardada como copia previa."
+                                .into()
+                        }
+                        Err(e) => format!("No se pudo preparar la restauración. {e}"),
+                    };
+                }
+            }
+            "maintenance" => {
+                self.notice = match self.flush().and_then(|_| general::maintenance(&self.db)) {
+                    Ok(report) => {
+                        general::log_event(&dir, "Mantenimiento de base completado");
+                        report
+                    }
+                    Err(e) => format!("Mantenimiento no completado. {e}"),
                 };
             }
+            "update" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.update_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(general::check_update().map_err(|e| e.to_string()));
+                });
+            }
+            _ => {}
         }
         if let Some(email) = connect {
             let mut setup = setup::Setup::default();
@@ -313,6 +571,146 @@ impl Brisa {
 }
 impl eframe::App for Brisa {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        ctx.set_zoom_factor(self.scale);
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some(info))) => {
+                    self.notice = format!("Hay una nueva versión de Brisa: {}", info.version);
+                    self.update_info = Some(info);
+                    self.update_rx = None;
+                }
+                Ok(Ok(None)) => {
+                    self.notice = "Brisa está actualizada.".into();
+                    self.update_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.notice = format!("No se pudo comprobar actualizaciones. {e}");
+                    self.update_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_rx = None,
+            }
+        }
+        let (ctrl_1, ctrl_2, ctrl_f, ctrl_comma, ctrl_s, f1) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::Num1),
+                i.modifiers.command && i.key_pressed(egui::Key::Num2),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.modifiers.command && i.key_pressed(egui::Key::Comma),
+                i.modifiers.command && i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::F1),
+            )
+        });
+        if ctrl_1 || ctrl_2 {
+            match self.docs.flush(&self.db) {
+                Ok(()) => {
+                    self.is_docs = ctrl_2;
+                    self.search.clear();
+                }
+                Err(e) => self.notice = e.to_string(),
+            }
+        }
+        if ctrl_f {
+            ctx.memory_mut(|memory| {
+                memory.request_focus(egui::Id::new("buscador_principal"))
+            });
+        }
+        if ctrl_comma {
+            self.settings_open = true;
+        }
+        if ctrl_s {
+            self.notice = match self.flush() {
+                Ok(()) => "Guardado.".into(),
+                Err(e) => format!("No se pudo guardar. {e}"),
+            };
+        }
+        if f1 {
+            self.help_open = true;
+        }
+        if self.help_open {
+            let mut open = true;
+            egui::Window::new("Ayuda y atajos")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Ctrl+1 · Correo");
+                    ui.label("Ctrl+2 · Documentos");
+                    ui.label("Ctrl+F · Buscar");
+                    ui.label("Ctrl+, · Configuración");
+                    ui.label("Ctrl+S · Guardar ahora");
+                    ui.label("Correo: C redactar · J/K navegar · Enter abrir · E archivar · U leído/no leído · S destacar · R responder · A responder a todos · F reenviar · Supr papelera");
+                    ui.label("Documentos: paneles Buscar, Esquema, Página, Comentarios y Referencias en la barra del editor.");
+                });
+            self.help_open = open;
+        }
+        if self.mail.settings_loaded {
+            self.desktop.set_enabled(self.mail.tray_enabled);
+            self.desktop.set_unread(self.mail.unread_total);
+            let title = if self.mail.unread_total > 0 {
+                format!("Brisa ({})", self.mail.unread_total)
+            } else {
+                "Brisa".to_owned()
+            };
+            if title != self.last_title {
+                self.last_title = title.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            }
+        }
+        if let Some(action) = self.desktop.poll() {
+            match action {
+                desktop::TrayAction::Open => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                desktop::TrayAction::Compose => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.is_docs = false;
+                    self.mail.compose_request = true;
+                }
+                desktop::TrayAction::Refresh => self.scheduler.refresh("*"),
+                desktop::TrayAction::Quit => {
+                    self.quit_requested = true;
+                    match self.flush() {
+                        Ok(()) => {
+                            if let Some(dir) = self.path.parent() {
+                                general::mark_session_clean(dir);
+                            }
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                        }
+                        Err(error) => {
+                            self.notice = format!("Hay cambios pendientes de guardar. {error}");
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        }
+                    }
+                }
+            }
+        }
+        let events = if self.mail.settings_loaded {
+            std::mem::take(&mut self.scheduler.events)
+        } else {
+            Vec::new()
+        };
+        for event in events {
+            if self.mail.settings_loaded && self.mail.notifications_enabled {
+                let subject = event["subject"].as_str().unwrap_or("Sin asunto");
+                let (title, body) = match event["kind"].as_str() {
+                    Some("snooze") => ("Correo pospuesto", subject.to_owned()),
+                    Some("reminder") => {
+                        ("Recordatorio de correo", format!("Sin respuesta: {subject}"))
+                    }
+                    _ => (
+                        "Correo nuevo",
+                        format!(
+                            "{} · {}",
+                            event["sender"].as_str().unwrap_or_default(),
+                            subject
+                        ),
+                    ),
+                };
+                desktop::notify(title, &body);
+            }
+        }
         if let Some(me) = self.mail.force_sync.take() {
             self.scheduler.refresh(&me);
         }
@@ -349,9 +747,29 @@ impl eframe::App for Brisa {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
-            if let Err(e) = self.flush() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.notice = format!("Hay cambios pendientes de guardar. {e}");
+            if self.mail.close_to_tray && !self.quit_requested {
+                match self.flush() {
+                    Ok(()) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    Err(e) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.notice = format!("Hay cambios pendientes de guardar. {e}");
+                    }
+                }
+            } else {
+                match self.flush() {
+                    Ok(()) => {
+                        if let Some(dir) = self.path.parent() {
+                            general::mark_session_clean(dir);
+                        }
+                    }
+                    Err(e) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.notice = format!("Hay cambios pendientes de guardar. {e}");
+                    }
+                }
             }
         }
         egui::TopBottomPanel::top("cabecera")
@@ -369,7 +787,7 @@ impl eframe::App for Brisa {
                 .frame(egui::Frame::new().fill(INK).inner_margin(8))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Cerrar").clicked() {
+                        if ui.button(general::tr(&self.language, "close")).clicked() {
                             self.notice.clear();
                         }
                         ui.colored_label(C::WHITE, &self.notice);
@@ -428,8 +846,20 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("datos"))
         });
     std::fs::create_dir_all(&dir)?;
-    let path = dir.canonicalize()?.join("brisa.sqlite");
+    let dir = dir.canonicalize()?;
+    let path = dir.join("brisa.sqlite");
+    let restored = general::apply_staged_restore(&dir, &path).unwrap_or(false);
+    let recovered = general::mark_session_start(&dir);
     let db = open(&path)?;
+    let language = general::language(&db);
+    let scale = general::get(&db, "scale")
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(1.)
+        .clamp(0.8, 1.6);
+    let contrast = general::get(&db, "contrast").as_deref() == Some("1");
+    look::set_contrast(contrast);
+    general::log_event(&dir, "Brisa iniciado");
+    account::restore_sessions(&db);
     let has_account = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM active_profile WHERE id=1)",
         [],
@@ -454,12 +884,32 @@ fn main() -> Result<()> {
                 has_account,
                 setup: (!has_account).then(setup::Setup::default),
                 scheduler: Default::default(),
+                desktop: Default::default(),
+                quit_requested: false,
+                last_title: String::new(),
                 mail: Default::default(),
                 docs: Default::default(),
                 is_docs: false,
                 settings_open: false,
                 search: String::new(),
-                notice: String::new(),
+                notice: if restored {
+                    "Base restaurada desde la copia cifrada. La anterior quedó guardada como copia previa."
+                        .into()
+                } else if recovered {
+                    "Brisa se cerró de forma inesperada la última vez. Tus datos se han recuperado desde la base local."
+                        .into()
+                } else {
+                    String::new()
+                },
+                language,
+                scale,
+                contrast,
+                backup_password: String::new(),
+                restore_password: String::new(),
+                log_open: false,
+                help_open: false,
+                update_rx: None,
+                update_info: None,
             }))
         }),
     )

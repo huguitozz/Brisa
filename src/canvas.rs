@@ -14,17 +14,192 @@ const SEP: &str = "<!--brisa-block-->";
 /// Ancho de una página A4 a 96 dpi; el alto sale de la proporción √2.
 const PAGE_WIDTH: f32 = 794.;
 const PAGE_RATIO: f32 = 1.414_213_5;
+#[derive(Clone, PartialEq)]
+struct Cell {
+    text: String,
+    rowspan: usize,
+    colspan: usize,
+    hidden: bool,
+}
+impl Cell {
+    fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            rowspan: 1,
+            colspan: 1,
+            hidden: false,
+        }
+    }
+}
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PageSetup {
+    pub size: String,       // A4 · A5 · Carta · Oficio
+    pub landscape: bool,
+    pub margin_mm: f32,
+    pub header: String,
+    pub footer: String,
+    pub number_start: i64,
+    pub number_format: String, // arabic · roman · alpha
+}
+impl Default for PageSetup {
+    fn default() -> Self {
+        Self {
+            size: "A4".into(),
+            landscape: false,
+            margin_mm: 20.,
+            header: String::new(),
+            footer: "Página {page} de {pages}".into(),
+            number_start: 1,
+            number_format: "arabic".into(),
+        }
+    }
+}
+impl PageSetup {
+    pub fn dimensions_mm(&self) -> (f32, f32) {
+        let (w, h) = match self.size.as_str() {
+            "A5" => (148., 210.),
+            "Carta" => (216., 279.),
+            "Oficio" => (216., 356.),
+            _ => (210., 297.),
+        };
+        if self.landscape { (h, w) } else { (w, h) }
+    }
+    pub fn to_json_public(&self) -> serde_json::Value {
+        self.to_json()
+    }
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "size":self.size,"landscape":self.landscape,"margin_mm":self.margin_mm,
+            "header":self.header,"footer":self.footer,
+            "number_start":self.number_start,"number_format":self.number_format
+        })
+    }
+    pub fn from_json_public(value: &serde_json::Value) -> Self {
+        Self::from_json(value)
+    }
+    fn from_json(value: &serde_json::Value) -> Self {
+        let mut setup = Self::default();
+        if let Some(size) = value["size"].as_str() {
+            if matches!(size, "A4" | "A5" | "Carta" | "Oficio") {
+                setup.size = size.into();
+            }
+        }
+        setup.landscape = value["landscape"] == true;
+        if let Some(margin) = value["margin_mm"].as_f64() {
+            setup.margin_mm = (margin as f32).clamp(5., 60.);
+        }
+        if let Some(header) = value["header"].as_str() {
+            setup.header = header.chars().take(300).collect();
+        }
+        if let Some(footer) = value["footer"].as_str() {
+            setup.footer = footer.chars().take(300).collect();
+        }
+        setup.number_start = value["number_start"].as_i64().unwrap_or(1).clamp(0, 10000);
+        if let Some(format) = value["number_format"].as_str() {
+            if matches!(format, "arabic" | "roman" | "alpha") {
+                setup.number_format = format.into();
+            }
+        }
+        setup
+    }
+    pub fn page_label(&self, index: usize, total: usize, title: &str) -> (String, String) {
+        let number = self.number_start + index as i64;
+        let formatted = match self.number_format.as_str() {
+            "roman" => roman(number.max(1) as usize).to_lowercase(),
+            "alpha" => {
+                let mut n = number.max(1) as usize;
+                let mut out = String::new();
+                while n > 0 {
+                    n -= 1;
+                    out.insert(0, (b'a' + (n % 26) as u8) as char);
+                    n /= 26;
+                }
+                out
+            }
+            _ => number.to_string(),
+        };
+        let render = |template: &str| {
+            template
+                .replace("{page}", &formatted)
+                .replace("{pages}", &total.to_string())
+                .replace("{title}", title)
+                .replace("{date}", &chrono::Local::now().format("%d/%m/%Y").to_string())
+        };
+        (render(&self.header), render(&self.footer))
+    }
+}
+
+fn roman(mut number: usize) -> String {
+    let mut out = String::new();
+    for (value, glyph) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while number >= value {
+            out.push_str(glyph);
+            number -= value;
+        }
+    }
+    out
+}
+
+#[derive(Clone, PartialEq)]
+struct DocComment {
+    id: String,
+    author: String,
+    text: String,
+    quote: String,
+    resolved: bool,
+    replies: Vec<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Reference {
+    key: String,
+    author: String,
+    title: String,
+    year: String,
+    source: String,
+}
+
 #[derive(Clone)]
 enum Block {
     Text(Text),
-    Table(Vec<Vec<String>>),
+    Table(Vec<Vec<Cell>>),
     Task(bool, String),
     PageBreak,
+    SectionBreak(PageSetup),
+    Toc,
+    Bibliography,
     Picture {
         data: Arc<str>,
         width: u32,
         x: f32,
         y: f32,
+        caption: String,
+        crop: [f32; 4], // izquierda, arriba, derecha, abajo en %
         texture: Option<TextureHandle>,
         failed: bool,
     },
@@ -78,6 +253,8 @@ impl Block {
             width: pic.width().clamp(60, 540),
             x: 0.,
             y: 0.,
+            caption: String::new(),
+            crop: [0.; 4],
             texture: None,
             failed: false,
         })
@@ -102,21 +279,55 @@ impl Block {
                 for row in rows {
                     out.push_str("<tr>");
                     for cell in row {
-                        out.push_str(&format!("<td>{}</td>", escape(cell)))
+                        if cell.hidden {
+                            continue;
+                        }
+                        out.push_str("<td");
+                        if cell.rowspan > 1 {
+                            out.push_str(&format!(r#" rowspan="{}""#, cell.rowspan));
+                        }
+                        if cell.colspan > 1 {
+                            out.push_str(&format!(r#" colspan="{}""#, cell.colspan));
+                        }
+                        out.push_str(&format!(">{}</td>", escape(&cell.text)));
                     }
                     out.push_str("</tr>")
                 }
                 out + "</table>"
             }
+            Self::SectionBreak(setup) => format!(
+                r#"<hr data-brisa-section="{}" style="page-break-after: always;">"#,
+                B64.encode(setup.to_json().to_string())
+            ),
+            Self::Toc => r#"<nav data-brisa-toc="1"></nav>"#.to_string(),
+            Self::Bibliography => r#"<section data-brisa-bibliography="1"></section>"#.to_string(),
             Self::PageBreak => "<hr style=\"page-break-after: always;\">".to_string(),
             Self::Picture {
-                data, width, x, y, ..
+                data,
+                width,
+                x,
+                y,
+                caption,
+                crop,
+                ..
             } => {
                 let mut out = format!(r#"<img width="{width}""#);
                 let x = x.round() as i32;
                 let y = y.round() as i32;
                 if x != 0 || y != 0 {
                     out.push_str(&format!(r#" data-x="{x}" data-y="{y}""#));
+                }
+                if !caption.is_empty() {
+                    out.push_str(&format!(
+                        r#" data-caption="{}""#,
+                        html_escape::encode_double_quoted_attribute(caption)
+                    ));
+                }
+                if crop.iter().any(|value| *value > 0.) {
+                    out.push_str(&format!(
+                        r#" data-crop="{:.0},{:.0},{:.0},{:.0}""#,
+                        crop[0], crop[1], crop[2], crop[3]
+                    ));
                 }
                 out.push_str(&format!(r#" src="{data}"/>"#));
                 out
@@ -129,11 +340,25 @@ impl Block {
             Self::Task(done, t) => format!("{} {t}", if *done { "[x]" } else { "[ ]" }),
             Self::Table(rows) => rows
                 .iter()
-                .map(|r| r.join("\t"))
+                .map(|r| {
+                    r.iter()
+                        .filter(|cell| !cell.hidden)
+                        .map(|cell| cell.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Self::PageBreak => "\u{c}".into(),
-            Self::Picture { .. } => "[Imagen]".into(),
+            Self::PageBreak | Self::SectionBreak(_) => "\u{c}".into(),
+            Self::Toc => "[Índice]".into(),
+            Self::Bibliography => "[Bibliografía]".into(),
+            Self::Picture { caption, .. } => {
+                if caption.is_empty() {
+                    "[Imagen]".into()
+                } else {
+                    format!("[Imagen: {caption}]")
+                }
+            }
         }
     }
 }
@@ -146,12 +371,17 @@ fn same_blocks(a: &[Block], b: &[Block]) -> bool {
         (Block::Table(a), Block::Table(b)) => a == b,
         (Block::Task(ad, at), Block::Task(bd, bt)) => ad == bd && at == bt,
         (Block::PageBreak, Block::PageBreak) => true,
+        (Block::SectionBreak(a), Block::SectionBreak(b)) => a == b,
+        (Block::Toc, Block::Toc) => true,
+        (Block::Bibliography, Block::Bibliography) => true,
         (
             Block::Picture {
                 data: ad,
                 width: aw,
                 x: ax,
                 y: ay,
+                caption: ac,
+                crop: acrop,
                 ..
             },
             Block::Picture {
@@ -159,9 +389,18 @@ fn same_blocks(a: &[Block], b: &[Block]) -> bool {
                 width: bw,
                 x: bx,
                 y: by,
+                caption: bc,
+                crop: bcrop,
                 ..
             },
-        ) => Arc::ptr_eq(ad, bd) && aw == bw && ax == bx && ay == by,
+        ) => {
+            Arc::ptr_eq(ad, bd)
+                && aw == bw
+                && ax == bx
+                && ay == by
+                && ac == bc
+                && acrop == bcrop
+        }
         _ => false,
     })
 }
@@ -187,13 +426,42 @@ pub struct Editor {
     zoom: f32,
     page_count: usize,
     suggestions: HashMap<(Lang, String), Vec<String>>,
+    setup: PageSetup,
+    comments: Vec<DocComment>,
+    references: Vec<Reference>,
+    track_changes: bool,
+    personal: BTreeSet<String>,
+    pub pending_personal_word: Option<String>,
+    search_open: bool,
+    outline_open: bool,
+    page_open: bool,
+    comments_open: bool,
+    references_open: bool,
+    find_text: String,
+    replace_text: String,
+    find_case: bool,
+    find_whole: bool,
+    find_regex: bool,
+    find_index: usize,
+    link_text: String,
+    bookmark_text: String,
+    footnote_text: String,
+    comment_text: String,
+    comment_author: String,
+    reference_key: String,
+    reference_author: String,
+    reference_title: String,
+    reference_year: String,
+    reference_source: String,
+    active_cell: (usize, usize),
+    document_title: String,
 }
 impl Editor {
     pub fn new(html: &str) -> Self {
         let mut blocks = vec![];
-        let special = Regex::new(r#"(?s)<table>.*?</table>|<img\b[^>]*\bwidth="[0-9]+"[^>]*\bsrc="data:image/(?:jpeg|png);base64,[A-Za-z0-9+/=]+"[^>]*/>|<p data-task="[01]">[☑☐] [^<]*</p>|<hr[^>]*page-break-after[^>]*>"#).unwrap();
+        let special = Regex::new(r#"(?s)<table>.*?</table>|<img\b[^>]*\bwidth="[0-9]+"[^>]*\bsrc="data:image/(?:jpeg|png);base64,[A-Za-z0-9+/=]+"[^>]*/>|<p data-task="[01]">[☑☐] [^<]*</p>|<hr[^>]*page-break-after[^>]*>|<nav data-brisa-toc="1"></nav>|<section data-brisa-bibliography="1"></section>"#).unwrap();
         let attrs = Regex::new(r#"([a-z-]+)="([^"]*)""#).unwrap();
-        let cell = Regex::new(r"(?s)<td>([^<]*)</td>").unwrap();
+        let cell = Regex::new(r#"(?s)<td([^>]*)>([^<]*)</td>"#).unwrap();
         let mut text_count = 0;
         let mut images = 0;
         let mut cells = 0;
@@ -206,6 +474,10 @@ impl Editor {
         let mut lang = Lang::default();
         let mut spell_on = true;
         let mut ignored = BTreeSet::new();
+        let mut setup = PageSetup::default();
+        let mut comments = Vec::new();
+        let mut references = Vec::new();
+        let mut track_changes = false;
         let mut body = html.trim_start_matches(MARKER);
         if let Some(rest) = body.strip_prefix("<!--brisa-lang:") {
             if let Some((meta, tail)) = rest.split_once("-->") {
@@ -227,6 +499,52 @@ impl Editor {
                 body = tail.strip_prefix(SEP).unwrap_or(tail);
             }
         }
+        if let Some(rest) = body.strip_prefix("<!--brisa-meta:") {
+            if let Some((encoded, tail)) = rest.split_once("-->") {
+                if let Ok(bytes) = B64.decode(encoded.trim()) {
+                    if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        setup = PageSetup::from_json(&meta["setup"]);
+                        track_changes = meta["track"] == true;
+                        if let Some(items) = meta["comments"].as_array() {
+                            comments = items
+                                .iter()
+                                .map(|item| DocComment {
+                                    id: item["id"].as_str().unwrap_or_default().into(),
+                                    author: item["author"].as_str().unwrap_or_default().into(),
+                                    text: item["text"].as_str().unwrap_or_default().into(),
+                                    quote: item["quote"].as_str().unwrap_or_default().into(),
+                                    resolved: item["resolved"] == true,
+                                    replies: item["replies"]
+                                        .as_array()
+                                        .map(|replies| {
+                                            replies
+                                                .iter()
+                                                .filter_map(|reply| {
+                                                    reply.as_str().map(str::to_owned)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default(),
+                                })
+                                .collect();
+                        }
+                        if let Some(items) = meta["references"].as_array() {
+                            references = items
+                                .iter()
+                                .map(|item| Reference {
+                                    key: item["key"].as_str().unwrap_or_default().into(),
+                                    author: item["author"].as_str().unwrap_or_default().into(),
+                                    title: item["title"].as_str().unwrap_or_default().into(),
+                                    year: item["year"].as_str().unwrap_or_default().into(),
+                                    source: item["source"].as_str().unwrap_or_default().into(),
+                                })
+                                .collect();
+                        }
+                    }
+                }
+                body = tail.strip_prefix(SEP).unwrap_or(tail);
+            }
+        }
         for fragment in body.split(SEP) {
             let mut pos = 0;
             for m in special.find_iter(fragment) {
@@ -235,15 +553,66 @@ impl Editor {
                 }
                 let raw = m.as_str();
                 let block = if raw.starts_with("<table>") {
-                    let rows: Vec<Vec<_>> = raw
-                        .split("</tr>")
-                        .map(|r| {
-                            cell.captures_iter(r)
-                                .map(|c| decode(&c[1]))
-                                .collect::<Vec<_>>()
-                        })
-                        .filter(|r| !r.is_empty())
-                        .collect();
+                    let mut rows: Vec<Vec<Cell>> = Vec::new();
+                    for row_html in raw.split("</tr>") {
+                        let parsed: Vec<Cell> = cell
+                            .captures_iter(row_html)
+                            .map(|capture| {
+                                let attrs = &capture[1];
+                                let span = |name: &str| {
+                                    Regex::new(&format!(r#"{name}="([0-9]+)""#))
+                                        .unwrap()
+                                        .captures(attrs)
+                                        .and_then(|found| found[1].parse::<usize>().ok())
+                                        .unwrap_or(1)
+                                        .clamp(1, 50)
+                                };
+                                Cell {
+                                    text: decode(&capture[2]),
+                                    rowspan: span("rowspan"),
+                                    colspan: span("colspan"),
+                                    hidden: false,
+                                }
+                            })
+                            .collect();
+                        if !parsed.is_empty() {
+                            rows.push(parsed);
+                        }
+                    }
+                    // Expande la rejilla con celdas ocultas bajo las combinadas.
+                    let width = rows
+                        .iter()
+                        .map(|row| row.iter().map(|cell| cell.colspan).sum::<usize>())
+                        .max()
+                        .unwrap_or(0);
+                    let mut grid: Vec<Vec<Cell>> =
+                        vec![vec![Cell::new(""); width]; rows.len()];
+                    for row in &mut grid {
+                        for cell in row {
+                            cell.hidden = true;
+                        }
+                    }
+                    for (r, row) in rows.into_iter().enumerate() {
+                        let mut c = 0;
+                        for cell in row {
+                            while c < width && !grid[r][c].hidden {
+                                c += 1;
+                            }
+                            if c >= width {
+                                break;
+                            }
+                            for dr in 0..cell.rowspan {
+                                for dc in 0..cell.colspan {
+                                    if r + dr < grid.len() && c + dc < width {
+                                        grid[r + dr][c + dc].hidden = true;
+                                    }
+                                }
+                            }
+                            grid[r][c] = cell.clone();
+                            c += cell.colspan;
+                        }
+                    }
+                    let rows = grid;
                     cells += rows.iter().map(Vec::len).sum::<usize>();
                     if cells > 10000
                         || rows.is_empty()
@@ -256,6 +625,8 @@ impl Editor {
                     images += 1;
                     let mut data = String::new();
                     let (mut width, mut x, mut y) = (420u32, 0f32, 0f32);
+                    let mut caption = String::new();
+                    let mut crop = [0f32; 4];
                     for a in attrs.captures_iter(raw) {
                         let value = &a[2];
                         match &a[1] {
@@ -265,6 +636,12 @@ impl Editor {
                             }
                             "data-x" => x = value.parse::<f32>().unwrap_or(0.),
                             "data-y" => y = value.parse::<f32>().unwrap_or(0.),
+                            "data-caption" => caption = decode(value),
+                            "data-crop" => {
+                                for (slot, part) in crop.iter_mut().zip(value.split(',')) {
+                                    *slot = part.parse::<f32>().unwrap_or(0.).clamp(0., 45.);
+                                }
+                            }
                             _ => (),
                         }
                     }
@@ -273,9 +650,28 @@ impl Editor {
                         width,
                         x,
                         y,
+                        caption,
+                        crop,
                         texture: None,
                         failed: images > 24,
                     }
+                } else if raw.starts_with("<nav") {
+                    Block::Toc
+                } else if raw.starts_with("<section") {
+                    Block::Bibliography
+                } else if raw.starts_with("<hr") && raw.contains("data-brisa-section") {
+                    let encoded = attrs
+                        .captures_iter(raw)
+                        .find(|a| &a[1] == "data-brisa-section")
+                        .map(|a| a[2].to_owned())
+                        .unwrap_or_default();
+                    let setup = B64
+                        .decode(encoded)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .map(|value| PageSetup::from_json(&value))
+                        .unwrap_or_default();
+                    Block::SectionBreak(setup)
                 } else if raw.starts_with("<hr") {
                     Block::PageBreak
                 } else {
@@ -310,12 +706,13 @@ impl Editor {
             .iter()
             .position(|b| matches!(b, Block::Text(_)))
             .unwrap();
+        let margin = (setup.margin_mm * 96. / 25.4).round().clamp(18., 120.) as i8;
         let mut ed = Self {
             blocks,
             active,
             cols: 3,
             rows: 3,
-            margin: 56,
+            margin,
             warning: String::new(),
             removed: None,
             words: 0,
@@ -332,7 +729,41 @@ impl Editor {
             zoom: 1.,
             page_count: 1,
             suggestions: HashMap::new(),
+            setup,
+            comments,
+            references,
+            track_changes,
+            personal: BTreeSet::new(),
+            pending_personal_word: None,
+            search_open: false,
+            outline_open: false,
+            page_open: false,
+            comments_open: false,
+            references_open: false,
+            find_text: String::new(),
+            replace_text: String::new(),
+            find_case: false,
+            find_whole: false,
+            find_regex: false,
+            find_index: 0,
+            link_text: String::new(),
+            bookmark_text: String::new(),
+            footnote_text: String::new(),
+            comment_text: String::new(),
+            comment_author: String::new(),
+            reference_key: String::new(),
+            reference_author: String::new(),
+            reference_title: String::new(),
+            reference_year: String::new(),
+            reference_source: String::new(),
+            active_cell: (0, 0),
+            document_title: String::new(),
         };
+        for block in &mut ed.blocks {
+            if let Block::Text(text) = block {
+                text.set_track_changes(ed.track_changes);
+            }
+        }
         ed.recount();
         ed
     }
@@ -371,24 +802,136 @@ impl Editor {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    fn encode(&self, safe: bool) -> String {
-        if safe && self.blocks.len() == 1 {
-            return self.blocks[0].html(safe);
+    pub fn headings(&self) -> Vec<(usize, u8, String, usize)> {
+        let mut out = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if let Block::Text(text) = block {
+                for (level, title, pos) in text.headings() {
+                    out.push((index, level, title, pos));
+                }
+            }
         }
-        let mut out = String::from(MARKER);
-        if !safe {
+        out
+    }
+    fn toc_html(&self) -> String {
+        let mut out = String::from("<nav><h2>Índice</h2><ul>");
+        for (_, level, title, _) in self.headings() {
+            let slug: String = title
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(|c| match c {
+                        'á' | 'à' | 'ä' | 'â' => 'a',
+                        'é' | 'è' | 'ë' | 'ê' => 'e',
+                        'í' | 'ì' | 'ï' | 'î' => 'i',
+                        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+                        'ú' | 'ù' | 'ü' | 'û' => 'u',
+                        'ñ' => 'n',
+                        'ç' => 'c',
+                        c if c.is_ascii_alphanumeric() => c,
+                        _ => '-',
+                    })
+                .collect::<String>()
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
             out.push_str(&format!(
-                "<!--brisa-lang:lang={};spell={};ignore={}-->",
-                self.lang.code(),
-                self.spell_on as u8,
-                self.ignored.iter().cloned().collect::<Vec<_>>().join(",")
+                r##"<li style="margin-left:{}px"><a href="#{}">{}</a></li>"##,
+                (level.saturating_sub(1) as usize) * 18,
+                html_escape::encode_double_quoted_attribute(&slug),
+                escape(&title)
             ));
         }
-        for (i, b) in self.blocks.iter().enumerate() {
-            if i > 0 || !safe {
-                out.push_str(SEP)
+        out + "</ul></nav>"
+    }
+    fn bibliography_html(&self) -> String {
+        let mut refs = self.references.clone();
+        refs.sort_by(|a, b| a.author.to_lowercase().cmp(&b.author.to_lowercase()));
+        let mut out = String::from("<section><h2>Bibliografía</h2><ol>");
+        for reference in refs {
+            out.push_str(&format!(
+                "<li id=\"ref-{}\"><strong>{}</strong> ({}) <em>{}</em>. {}</li>",
+                html_escape::encode_double_quoted_attribute(&reference.key),
+                escape(&reference.author),
+                escape(&reference.year),
+                escape(&reference.title),
+                escape(&reference.source)
+            ));
+        }
+        out + "</ol></section>"
+    }
+    fn footnotes_html(&self) -> String {
+        let notes: Vec<String> = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(text.footnotes()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if notes.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("<hr><section><h2>Notas</h2><ol>");
+        for note in notes {
+            out.push_str(&format!("<li>{}</li>", escape(&note)));
+        }
+        out + "</ol></section>"
+    }
+    fn meta_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "setup":self.setup.to_json(),
+            "track":self.track_changes,
+            "comments":self.comments.iter().map(|comment| serde_json::json!({
+                "id":comment.id,"author":comment.author,"text":comment.text,
+                "quote":comment.quote,"resolved":comment.resolved,"replies":comment.replies
+            })).collect::<Vec<_>>(),
+            "references":self.references.iter().map(|reference| serde_json::json!({
+                "key":reference.key,"author":reference.author,"title":reference.title,
+                "year":reference.year,"source":reference.source
+            })).collect::<Vec<_>>()
+        })
+    }
+    pub fn page_setup(&self) -> PageSetup {
+        self.setup.clone()
+    }
+    pub fn set_personal_dictionary(&mut self, words: BTreeSet<String>) {
+        self.personal = words;
+    }
+    pub fn set_document_title(&mut self, title: &str) {
+        self.document_title = title.chars().take(300).collect();
+    }
+    fn encode(&self, safe: bool) -> String {
+        if safe {
+            let mut out = format!(
+                "<!--brisa-page:{}-->",
+                B64.encode(self.setup.to_json().to_string())
+            );
+            for block in &self.blocks {
+                out.push_str(&match block {
+                    Block::Toc => self.toc_html(),
+                    Block::Bibliography => self.bibliography_html(),
+                    _ => block.html(true),
+                });
             }
-            out.push_str(&b.html(safe))
+            out.push_str(&self.footnotes_html());
+            return out;
+        }
+        let mut out = String::from(MARKER);
+        out.push_str(&format!(
+            "<!--brisa-lang:lang={};spell={};ignore={}-->",
+            self.lang.code(),
+            self.spell_on as u8,
+            self.ignored.iter().cloned().collect::<Vec<_>>().join(",")
+        ));
+        out.push_str(&format!(
+            "<!--brisa-meta:{}-->",
+            B64.encode(self.meta_json().to_string())
+        ));
+        for block in &self.blocks {
+            out.push_str(SEP);
+            out.push_str(&block.html(false));
         }
         out
     }
@@ -456,28 +999,44 @@ impl Editor {
     /// Geometría de la página A4 según el ancho disponible y el zoom:
     /// (ancho de página, alto de página, ancho útil, alto útil sin pie).
     fn page_geometry(&self, available: f32) -> (f32, f32, f32, f32) {
-        let page_w = (available - 12.).clamp(180., PAGE_WIDTH * self.zoom);
-        let page_h = page_w * PAGE_RATIO;
-        let margin = self.margin as f32;
+        self.page_geometry_setup(&self.setup, available)
+    }
+    fn page_geometry_setup(
+        &self,
+        setup: &PageSetup,
+        available: f32,
+    ) -> (f32, f32, f32, f32) {
+        let (width_mm, height_mm) = setup.dimensions_mm();
+        let natural_w = width_mm * 96. / 25.4;
+        let page_w = (available - 12.).clamp(180., natural_w * self.zoom);
+        let scale = page_w / natural_w;
+        let page_h = height_mm * 96. / 25.4 * scale;
+        let margin = setup.margin_mm * 96. / 25.4 * scale;
         (
             page_w,
             page_h,
             (page_w - 2. * margin).max(100.),
-            (page_h - 2. * margin - 26.).max(120.),
+            (page_h - 2. * margin - 52.).max(120.),
         )
     }
     fn block_height(&mut self, ui: &Ui, index: usize, content_w: f32) -> f32 {
         let active = self.active;
+        let heading_count = self.headings().len();
+        let reference_count = self.references.len();
         match &mut self.blocks[index] {
             Block::Text(text) => text.height(ui, content_w) + 6.,
             Block::Task(..) => 34.,
-            Block::PageBreak => 30.,
+            Block::PageBreak | Block::SectionBreak(_) => 30.,
+            Block::Toc => 40. + heading_count as f32 * 24.,
+            Block::Bibliography => 40. + reference_count as f32 * 28.,
             Block::Table(rows) => {
                 rows.len() as f32 * 31. + if active == index { 38. } else { 6. }
             }
             Block::Picture {
                 width,
                 y,
+                caption,
+                crop,
                 texture,
                 ..
             } => {
@@ -488,27 +1047,50 @@ impl Editor {
                         display_w * size.y / size.x.max(1.)
                     }
                     None => display_w * 0.62,
-                };
-                display_h + 14. + y.max(0.) + if active == index { 36. } else { 0. }
+                } * (1. - (crop[1] + crop[3]) / 100.).max(0.1);
+                display_h
+                    + 14.
+                    + y.max(0.)
+                    + if caption.is_empty() { 0. } else { 24. }
+                    + if active == index { 76. } else { 0. }
             }
         }
     }
     /// Reparte los bloques en páginas A4. Un salto manual cierra la página.
-    fn paginate(&mut self, ui: &Ui, content_w: f32, content_h: f32) -> (Vec<Vec<usize>>, Vec<f32>) {
-        let heights: Vec<f32> = (0..self.blocks.len())
-            .map(|i| self.block_height(ui, i, content_w))
-            .collect();
+    fn paginate(
+        &mut self,
+        ui: &Ui,
+        available: f32,
+    ) -> (Vec<Vec<usize>>, Vec<f32>, Vec<PageSetup>) {
         let mut pages: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut setups = vec![self.setup.clone()];
+        let mut heights = vec![0.; self.blocks.len()];
         let mut used = 0.;
-        for (i, height) in heights.iter().enumerate() {
-            if matches!(self.blocks[i], Block::PageBreak) {
-                pages.last_mut().unwrap().push(i);
-                pages.push(Vec::new());
-                used = 0.;
-                continue;
+        for i in 0..self.blocks.len() {
+            let setup = setups.last().unwrap().clone();
+            let (_, _, content_w, content_h) = self.page_geometry_setup(&setup, available);
+            let height = self.block_height(ui, i, content_w);
+            heights[i] = height;
+            match &self.blocks[i] {
+                Block::PageBreak => {
+                    pages.last_mut().unwrap().push(i);
+                    pages.push(Vec::new());
+                    setups.push(setup);
+                    used = 0.;
+                    continue;
+                }
+                Block::SectionBreak(next) => {
+                    pages.last_mut().unwrap().push(i);
+                    pages.push(Vec::new());
+                    setups.push(next.clone());
+                    used = 0.;
+                    continue;
+                }
+                _ => {}
             }
             if used > 0. && used + height > content_h {
                 pages.push(Vec::new());
+                setups.push(setup);
                 used = 0.;
             }
             pages.last_mut().unwrap().push(i);
@@ -516,8 +1098,9 @@ impl Editor {
         }
         if pages.len() > 1 && pages.last().is_some_and(|page| page.is_empty()) {
             pages.pop();
+            setups.pop();
         }
-        (pages, heights)
+        (pages, heights, setups)
     }
     /// Parte los bloques de texto que no caben en lo que queda de página,
     /// por el límite de párrafo o frase más cercano, para que el documento
@@ -528,7 +1111,7 @@ impl Editor {
             let mut remaining = content_h;
             let mut candidate = None;
             for i in 0..self.blocks.len() {
-                if matches!(self.blocks[i], Block::PageBreak) {
+                if matches!(self.blocks[i], Block::PageBreak | Block::SectionBreak(_)) {
                     remaining = content_h;
                     continue;
                 }
@@ -607,7 +1190,9 @@ impl Editor {
         let mut errors = Vec::new();
         for block in &mut self.blocks {
             if let Block::Text(text) = block {
-                for (_, word) in text.misspellings(self.lang, &self.ignored) {
+                let ignored: BTreeSet<String> =
+                    self.ignored.union(&self.personal).cloned().collect();
+                for (_, word) in text.misspellings(self.lang, &ignored) {
                     if seen.insert(word.clone()) {
                         errors.push(word.clone());
                     }
@@ -622,6 +1207,552 @@ impl Editor {
             .or_insert_with(|| crate::spell::suggest(self.lang, word, 5))
             .clone()
     }
+    fn grammar_issues(&self) -> Vec<String> {
+        let text = self.text();
+        let mut issues = Vec::new();
+        if text.contains("  ") {
+            issues.push("Doble espacio".into());
+        }
+        for mark in [" .", " ,", " ;", " :", " !", " ?"] {
+            if text.contains(mark) {
+                issues.push(format!("Espacio antes de «{}»", mark.trim()));
+            }
+        }
+        let words: Vec<String> = text
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .map(|word| word.to_lowercase())
+            .collect();
+        for pair in words.windows(2) {
+            if pair[0] == pair[1] && pair[0].chars().count() > 2 {
+                issues.push(format!("Palabra repetida: «{}»", pair[0]));
+                break;
+            }
+        }
+        let mut sentence_start = true;
+        for ch in text.chars() {
+            if sentence_start && ch.is_alphabetic() {
+                if ch.is_lowercase() {
+                    issues.push("Frase que empieza en minúscula".into());
+                    break;
+                }
+                sentence_start = false;
+            } else if matches!(ch, '.' | '!' | '?') {
+                sentence_start = true;
+            }
+        }
+        for (open, close, name) in [('(', ')', "paréntesis"), ('[', ']', "corchetes")] {
+            if text.matches(open).count() != text.matches(close).count() {
+                issues.push(format!("{name} sin cerrar"));
+            }
+        }
+        if text.matches('"').count() % 2 == 1 {
+            issues.push("Comillas sin cerrar".into());
+        }
+        issues
+    }
+
+    fn panels(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        // Buscar y reemplazar
+        if self.search_open {
+            let mut open = true;
+            egui::Window::new("Buscar y reemplazar")
+                .open(&mut open)
+                .default_width(420.)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Buscar");
+                        ui.add(TextEdit::singleline(&mut self.find_text).desired_width(240.));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Reemplazar");
+                        ui.add(
+                            TextEdit::singleline(&mut self.replace_text).desired_width(240.),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.find_case, "Mayúsculas");
+                        ui.checkbox(&mut self.find_whole, "Palabra completa");
+                        ui.checkbox(&mut self.find_regex, "Regex");
+                    });
+                    let mut matches: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+                    let mut error = String::new();
+                    for (index, block) in self.blocks.iter().enumerate() {
+                        if let Block::Text(text) = block {
+                            match text.find_ranges(
+                                &self.find_text,
+                                self.find_case,
+                                self.find_whole,
+                                self.find_regex,
+                            ) {
+                                Ok(ranges) => {
+                                    matches.extend(ranges.into_iter().map(|range| (index, range)))
+                                }
+                                Err(message) => error = message,
+                            }
+                        }
+                    }
+                    if !error.is_empty() {
+                        ui.colored_label(egui::Color32::from_rgb(195, 64, 48), error);
+                    } else {
+                        ui.label(format!("{} coincidencias en el texto", matches.len()));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Anterior").clicked() && !matches.is_empty() {
+                            self.find_index = self
+                                .find_index
+                                .checked_sub(1)
+                                .unwrap_or(matches.len() - 1);
+                            let (block, range) = matches[self.find_index % matches.len()].clone();
+                            self.active = block;
+                            if let Block::Text(text) = &mut self.blocks[block] {
+                                text.select_range(range);
+                            }
+                            self.focus = Some(block);
+                        }
+                        if ui.button("Siguiente").clicked() && !matches.is_empty() {
+                            self.find_index = (self.find_index + 1) % matches.len();
+                            let (block, range) = matches[self.find_index].clone();
+                            self.active = block;
+                            if let Block::Text(text) = &mut self.blocks[block] {
+                                text.select_range(range);
+                            }
+                            self.focus = Some(block);
+                        }
+                        if ui.button("Reemplazar").clicked() && !matches.is_empty() {
+                            let (block, range) =
+                                matches[self.find_index.min(matches.len() - 1)].clone();
+                            if let Block::Text(text) = &mut self.blocks[block] {
+                                changed |= text.replace_range(range, &self.replace_text.clone());
+                            }
+                        }
+                        if ui.button("Reemplazar todo").clicked() {
+                            let mut by_block: std::collections::BTreeMap<
+                                usize,
+                                Vec<std::ops::Range<usize>>,
+                            > = Default::default();
+                            for (block, range) in matches {
+                                by_block.entry(block).or_default().push(range);
+                            }
+                            for (block, ranges) in by_block {
+                                if let Block::Text(text) = &mut self.blocks[block] {
+                                    changed |= text.replace_ranges(
+                                        &ranges,
+                                        &self.replace_text.clone(),
+                                    ) > 0;
+                                }
+                            }
+                            // Tareas y tablas: sustitución literal sencilla.
+                            if !self.find_regex && !self.find_text.is_empty() {
+                                let needle = if self.find_case {
+                                    self.find_text.clone()
+                                } else {
+                                    self.find_text.to_lowercase()
+                                };
+                                for block in &mut self.blocks {
+                                    match block {
+                                        Block::Task(_, line) => {
+                                            if line.to_lowercase().contains(&needle) {
+                                                *line = line.replace(
+                                                    &self.find_text.clone(),
+                                                    &self.replace_text.clone(),
+                                                );
+                                                changed = true;
+                                            }
+                                        }
+                                        Block::Table(rows) => {
+                                            for row in rows {
+                                                for cell in row {
+                                                    if cell.text.to_lowercase().contains(&needle) {
+                                                        cell.text = cell.text.replace(
+                                                            &self.find_text.clone(),
+                                                            &self.replace_text.clone(),
+                                                        );
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            self.search_open = open;
+        }
+        // Esquema, enlaces, marcadores y notas
+        if self.outline_open {
+            let mut open = true;
+            egui::Window::new("Esquema, enlaces y notas")
+                .open(&mut open)
+                .default_width(420.)
+                .show(ui.ctx(), |ui| {
+                    let headings = self.headings();
+                    if headings.is_empty() {
+                        ui.label("Sin encabezados. Aplica Encabezado 1–6 a los títulos.");
+                    }
+                    for (block, level, title, pos) in headings {
+                        if ui
+                            .button(format!(
+                                "{}{}",
+                                "  ".repeat(level.saturating_sub(1) as usize),
+                                title
+                            ))
+                            .clicked()
+                        {
+                            self.active = block;
+                            if let Block::Text(text) = &mut self.blocks[block] {
+                                text.select_range(pos..pos);
+                            }
+                            self.focus = Some(block);
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Aplica sobre el texto seleccionado:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.link_text)
+                                .hint_text("https://… o #marcador")
+                                .desired_width(230.),
+                        );
+                        if ui.button("Enlace").clicked() {
+                            if let Block::Text(text) = &mut self.blocks[self.active] {
+                                changed |= text.apply_link(&self.link_text.clone());
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.bookmark_text)
+                                .hint_text("nombre-del-marcador")
+                                .desired_width(230.),
+                        );
+                        if ui.button("Marcador").clicked() {
+                            if let Block::Text(text) = &mut self.blocks[self.active] {
+                                changed |= text.apply_bookmark(&self.bookmark_text.clone());
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.footnote_text)
+                                .hint_text("Texto de la nota al pie")
+                                .desired_width(230.),
+                        );
+                        if ui.button("Nota al pie").clicked() {
+                            if let Block::Text(text) = &mut self.blocks[self.active] {
+                                changed |= text.apply_footnote(&self.footnote_text.clone());
+                            }
+                        }
+                    });
+                });
+            self.outline_open = open;
+        }
+        // Página y secciones
+        if self.page_open {
+            let mut open = true;
+            egui::Window::new("Página, encabezado y pie")
+                .open(&mut open)
+                .default_width(460.)
+                .show(ui.ctx(), |ui| {
+                    let editing_section = matches!(
+                        self.blocks.get(self.active),
+                        Some(Block::SectionBreak(_))
+                    );
+                    ui.label(if editing_section {
+                        "Editando la sección seleccionada"
+                    } else {
+                        "Editando la página del documento"
+                    });
+                    let setup = match &mut self.blocks[self.active] {
+                        Block::SectionBreak(setup) => setup,
+                        _ => &mut self.setup,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        for size in ["A4", "A5", "Carta", "Oficio"] {
+                            if ui
+                                .selectable_value(&mut setup.size, size.to_owned(), size)
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                        if ui.checkbox(&mut setup.landscape, "Horizontal").changed() {
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Márgenes (mm)");
+                        if ui
+                            .add(egui::Slider::new(&mut setup.margin_mm, 5.0..=60.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.label("Encabezado");
+                    if ui
+                        .add(TextEdit::singleline(&mut setup.header).desired_width(380.))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label("Pie");
+                    if ui
+                        .add(TextEdit::singleline(&mut setup.footer).desired_width(380.))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.small("Marcas: {page} {pages} {title} {date}");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Numeración desde");
+                        if ui
+                            .add(egui::DragValue::new(&mut setup.number_start).range(0..=10000))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        for (value, label) in
+                            [("arabic", "1, 2, 3"), ("roman", "i, ii, iii"), ("alpha", "a, b, c")]
+                        {
+                            if ui
+                                .selectable_value(
+                                    &mut setup.number_format,
+                                    value.to_owned(),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                    if !editing_section {
+                        self.margin =
+                            (self.setup.margin_mm * 96. / 25.4).round().clamp(18., 120.) as i8;
+                    }
+                });
+            self.page_open = open;
+        }
+        // Comentarios y control de cambios
+        if self.comments_open {
+            let mut open = true;
+            egui::Window::new("Comentarios y cambios")
+                .open(&mut open)
+                .default_width(480.)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.comment_author)
+                                .hint_text("Tu nombre")
+                                .desired_width(130.),
+                        );
+                        ui.add(
+                            TextEdit::singleline(&mut self.comment_text)
+                                .hint_text("Comentario sobre la selección")
+                                .desired_width(230.),
+                        );
+                        if ui.button("Comentar").clicked() {
+                            if let Block::Text(text) = &mut self.blocks[self.active] {
+                                let quote = text.selected_text();
+                                if !quote.is_empty() && !self.comment_text.trim().is_empty() {
+                                    let id = format!(
+                                        "c{}-{}",
+                                        chrono::Utc::now().timestamp_millis(),
+                                        self.comments.len()
+                                    );
+                                    if text.apply_comment(&id) {
+                                        self.comments.push(DocComment {
+                                            id,
+                                            author: if self.comment_author.trim().is_empty() {
+                                                "Hugo".into()
+                                            } else {
+                                                self.comment_author.trim().into()
+                                            },
+                                            text: self.comment_text.trim().into(),
+                                            quote,
+                                            resolved: false,
+                                            replies: Vec::new(),
+                                        });
+                                        self.comment_text.clear();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("comentarios_doc")
+                        .max_height(300.)
+                        .show(ui, |ui| {
+                            let mut delete = None;
+                            for (index, comment) in self.comments.iter_mut().enumerate() {
+                                ui.separator();
+                                ui.label(format!(
+                                    "{} · «{}»{}",
+                                    comment.author,
+                                    comment.quote.chars().take(80).collect::<String>(),
+                                    if comment.resolved { " · resuelto" } else { "" }
+                                ));
+                                ui.label(&comment.text);
+                                for reply in &comment.replies {
+                                    ui.small(format!("↳ {reply}"));
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(if comment.resolved {
+                                            "Reabrir"
+                                        } else {
+                                            "Resolver"
+                                        })
+                                        .clicked()
+                                    {
+                                        comment.resolved = !comment.resolved;
+                                        changed = true;
+                                    }
+                                    if ui.small_button("Responder").clicked()
+                                        && !self.comment_text.trim().is_empty()
+                                    {
+                                        comment.replies.push(format!(
+                                            "{}: {}",
+                                            if self.comment_author.trim().is_empty() {
+                                                "Hugo"
+                                            } else {
+                                                self.comment_author.trim()
+                                            },
+                                            self.comment_text.trim()
+                                        ));
+                                        self.comment_text.clear();
+                                        changed = true;
+                                    }
+                                    if ui.small_button("Borrar").clicked() {
+                                        delete = Some(index);
+                                    }
+                                });
+                            }
+                            if let Some(index) = delete {
+                                let removed = self.comments.remove(index);
+                                for block in &mut self.blocks {
+                                    if let Block::Text(text) = block {
+                                        text.remove_comment(&removed.id);
+                                    }
+                                }
+                                changed = true;
+                            }
+                        });
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.track_changes, "Control de cambios")
+                        .changed()
+                    {
+                        for block in &mut self.blocks {
+                            if let Block::Text(text) = block {
+                                text.set_track_changes(self.track_changes);
+                            }
+                        }
+                        changed = true;
+                    }
+                    let (insertions, deletions) = self
+                        .blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            Block::Text(text) => Some(text.tracked_counts()),
+                            _ => None,
+                        })
+                        .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+                    ui.label(format!(
+                        "{insertions} caracteres insertados · {deletions} borrados"
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Aceptar todos").clicked() {
+                            for block in &mut self.blocks {
+                                if let Block::Text(text) = block {
+                                    changed |= text.resolve_changes(true);
+                                }
+                            }
+                        }
+                        if ui.button("Rechazar todos").clicked() {
+                            for block in &mut self.blocks {
+                                if let Block::Text(text) = block {
+                                    changed |= text.resolve_changes(false);
+                                }
+                            }
+                        }
+                    });
+                });
+            self.comments_open = open;
+        }
+        // Referencias
+        if self.references_open {
+            let mut open = true;
+            egui::Window::new("Referencias y citas")
+                .open(&mut open)
+                .default_width(480.)
+                .show(ui.ctx(), |ui| {
+                    for (label, value) in [
+                        ("Clave", &mut self.reference_key),
+                        ("Autor", &mut self.reference_author),
+                        ("Título", &mut self.reference_title),
+                        ("Año", &mut self.reference_year),
+                        ("Fuente/URL", &mut self.reference_source),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            ui.add(TextEdit::singleline(value).desired_width(300.));
+                        });
+                    }
+                    if ui.button("Añadir referencia").clicked()
+                        && !self.reference_key.trim().is_empty()
+                    {
+                        self.references.push(Reference {
+                            key: self.reference_key.trim().into(),
+                            author: self.reference_author.trim().into(),
+                            title: self.reference_title.trim().into(),
+                            year: self.reference_year.trim().into(),
+                            source: self.reference_source.trim().into(),
+                        });
+                        changed = true;
+                    }
+                    ui.separator();
+                    let mut delete = None;
+                    for (index, reference) in self.references.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "[{}] {} ({}) {}",
+                                reference.key, reference.author, reference.year, reference.title
+                            ));
+                            if ui.small_button("Citar").clicked() {
+                                if let Block::Text(text) = &mut self.blocks[self.active] {
+                                    text.insert_at_cursor(&format!(
+                                        " ({}, {})",
+                                        reference.author, reference.year
+                                    ));
+                                    changed = true;
+                                }
+                            }
+                            if ui.small_button("Borrar").clicked() {
+                                delete = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = delete {
+                        self.references.remove(index);
+                        changed = true;
+                    }
+                    if ui.button("Insertar bibliografía").clicked() {
+                        self.insert(Block::Bibliography);
+                        changed = true;
+                    }
+                });
+            self.references_open = open;
+        }
+        changed
+    }
+
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         let mut changed = false;
         let down = ui.input(|i| i.pointer.any_down());
@@ -684,7 +1815,7 @@ impl Editor {
                         });
                         if ui.button("Insertar tabla").clicked() {
                             self.insert(Block::Table(vec![
-                                vec![String::new(); self.cols];
+                                vec![Cell::new(""); self.cols];
                                 self.rows
                             ]));
                             changed = true;
@@ -717,6 +1848,40 @@ impl Editor {
                     {
                         self.insert(Block::PageBreak);
                         changed = true
+                    }
+                    if ui.button("Índice").clicked() {
+                        self.insert(Block::Toc);
+                        changed = true;
+                    }
+                    if ui.button("Bibliografía").clicked() {
+                        self.insert(Block::Bibliography);
+                        changed = true;
+                    }
+                    if ui.button("Sección").on_hover_text("Nueva sección con su propia página").clicked() {
+                        self.insert(Block::SectionBreak(self.setup.clone()));
+                        changed = true;
+                    }
+                    ui.separator();
+                    if ui.selectable_label(self.search_open, "Buscar").clicked() {
+                        self.search_open = !self.search_open;
+                    }
+                    if ui.selectable_label(self.outline_open, "Esquema").clicked() {
+                        self.outline_open = !self.outline_open;
+                    }
+                    if ui.selectable_label(self.page_open, "Página").clicked() {
+                        self.page_open = !self.page_open;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.comments_open,
+                            format!("Comentarios ({})", self.comments.iter().filter(|c| !c.resolved).count()),
+                        )
+                        .clicked()
+                    {
+                        self.comments_open = !self.comments_open;
+                    }
+                    if ui.selectable_label(self.references_open, "Referencias").clicked() {
+                        self.references_open = !self.references_open;
                     }
                     ui.separator();
                     let spell_label = if !self.spell_on {
@@ -752,6 +1917,8 @@ impl Editor {
                     ui.menu_button("Márgenes", |ui| {
                         for (m, label) in [(24, "Estrechos"), (56, "Normales"), (84, "Amplios")] {
                             if ui.selectable_value(&mut self.margin, m, label).clicked() {
+                                self.setup.margin_mm = m as f32 * 25.4 / 96.;
+                                changed = true;
                                 ui.close_menu()
                             }
                         }
@@ -816,6 +1983,8 @@ impl Editor {
             let mut open = true;
             let mut replace: Option<(String, String)> = None;
             let mut ignore: Option<String> = None;
+            let mut personal: Option<String> = None;
+            let grammar = self.grammar_issues();
             egui::Window::new("Corrector ortográfico")
                 .open(&mut open)
                 .collapsible(false)
@@ -886,6 +2055,15 @@ impl Editor {
                                             }
                                         }
                                         if ui
+                                            .small_button("Diccionario personal")
+                                            .on_hover_text(
+                                                "No volver a marcarla en ningún documento",
+                                            )
+                                            .clicked()
+                                        {
+                                            personal = Some(word.clone());
+                                        }
+                                        if ui
                                             .small_button("Ignorar")
                                             .on_hover_text(
                                                 "No volver a marcarla en este documento",
@@ -903,6 +2081,20 @@ impl Editor {
                                     ));
                                 }
                             });
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("GRAMÁTICA BÁSICA")
+                            .small()
+                            .strong()
+                            .color(look::muted()),
+                    );
+                    if grammar.is_empty() {
+                        ui.label("✓ Sin avisos básicos.");
+                    } else {
+                        for issue in &grammar {
+                            ui.label(format!("• {issue}"));
+                        }
                     }
                     if !self.ignored.is_empty() {
                         ui.separator();
@@ -931,7 +2123,12 @@ impl Editor {
                 self.ignored.insert(word);
                 changed = true;
             }
+            if let Some(word) = personal {
+                self.personal.insert(word.to_lowercase());
+                self.pending_personal_word = Some(word);
+            }
         }
+        changed |= self.panels(ui);
         ui.add_space(6.);
         let mut action = None;
         // Páginas A4: se parte el texto que no cabe y cada hoja se dibuja
@@ -939,16 +2136,18 @@ impl Editor {
         let (page_w, page_h, content_w, content_h) =
             self.page_geometry(ui.available_width());
         self.reflow(ui, content_w, content_h);
-        let (pages, heights) = self.paginate(ui, content_w, content_h);
+        let (pages, heights, setups) = self.paginate(ui, ui.available_width());
         if self.page_count != pages.len() {
             self.page_count = pages.len();
             ui.ctx().request_repaint();
         }
         let count = self.blocks.len();
-        let margin = self.margin;
-        let spell = self
-            .spell_on
-            .then(|| (self.lang, self.ignored.clone()));
+        let spell = self.spell_on.then(|| {
+            (
+                self.lang,
+                self.ignored.union(&self.personal).cloned().collect(),
+            )
+        });
         egui::ScrollArea::vertical()
             .id_salt("doc-canvas")
             .auto_shrink([false, false])
@@ -958,6 +2157,11 @@ impl Editor {
                         if page_index > 0 {
                             ui.add_space(18.);
                         }
+                        let setup = &setups[page_index];
+                        let (page_w, page_h, content_w, content_h) =
+                            self.page_geometry_setup(setup, ui.available_width());
+                        let margin = ((page_w - content_w) / 2.).round() as i8;
+                        let (header, footer) = setup.page_label(page_index, pages.len(), &self.document_title.clone());
                         let used: f32 = page.iter().map(|i| heights[*i]).sum();
                         egui::Frame::new()
                             .fill(look::panel())
@@ -977,6 +2181,16 @@ impl Editor {
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.y = 6.;
+                                        if !header.is_empty() {
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    RichText::new(&header)
+                                                        .small()
+                                                        .color(look::muted()),
+                                                );
+                                            });
+                                            ui.separator();
+                                        }
                                         for &i in page {
                                             ui.push_id(i, |ui| {
                                                 let mut active = false;
@@ -1007,6 +2221,9 @@ impl Editor {
                                                         }
                                                     }
                                                 };
+                                                let toc_headings = self.headings();
+                                                let bibliography_refs =
+                                                    self.references.clone();
                                                 let block = &mut self.blocks[i];
                                                 match block {
                                                     Block::Text(t) => {
@@ -1039,6 +2256,102 @@ impl Editor {
                                                                 tools(ui, &mut action);
                                                             }
                                                         });
+                                                    }
+                                                    Block::SectionBreak(setup) => {
+                                                        let selected = self.active == i;
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let label = ui.selectable_label(
+                                                                selected,
+                                                                format!(
+                                                                    "— Sección nueva · {} {} —",
+                                                                    setup.size,
+                                                                    if setup.landscape {
+                                                                        "horizontal"
+                                                                    } else {
+                                                                        "vertical"
+                                                                    }
+                                                                ),
+                                                            );
+                                                            active |= label.clicked();
+                                                            if selected {
+                                                                if ui
+                                                                    .small_button("Editar página")
+                                                                    .clicked()
+                                                                {
+                                                                    self.page_open = true;
+                                                                }
+                                                                tools(ui, &mut action);
+                                                            }
+                                                        });
+                                                    }
+                                                    Block::Toc => {
+                                                        let selected = self.active == i;
+                                                        ui.vertical(|ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.heading("Índice");
+                                                                if selected {
+                                                                    tools(ui, &mut action);
+                                                                }
+                                                            });
+                                                            let headings = toc_headings.clone();
+                                                            if headings.is_empty() {
+                                                                ui.small("Añade encabezados y aparecerán aquí.");
+                                                            }
+                                                            for (_, level, title, _) in headings {
+                                                                ui.label(format!(
+                                                                    "{}{}",
+                                                                    "    ".repeat(
+                                                                        level.saturating_sub(1)
+                                                                            as usize,
+                                                                    ),
+                                                                    title
+                                                                ));
+                                                            }
+                                                        });
+                                                        active |= ui
+                                                            .interact(
+                                                                ui.min_rect(),
+                                                                ui.id().with("toc"),
+                                                                egui::Sense::click(),
+                                                            )
+                                                            .clicked();
+                                                    }
+                                                    Block::Bibliography => {
+                                                        let selected = self.active == i;
+                                                        ui.vertical(|ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.heading("Bibliografía");
+                                                                if selected {
+                                                                    tools(ui, &mut action);
+                                                                }
+                                                            });
+                                                            if bibliography_refs.is_empty() {
+                                                                ui.small("Añade referencias en el panel Referencias.");
+                                                            }
+                                                            let mut refs =
+                                                                bibliography_refs.clone();
+                                                            refs.sort_by(|a, b| {
+                                                                a.author
+                                                                    .to_lowercase()
+                                                                    .cmp(&b.author.to_lowercase())
+                                                            });
+                                                            for reference in refs {
+                                                                ui.label(format!(
+                                                                    "{} ({}) {}. {}",
+                                                                    reference.author,
+                                                                    reference.year,
+                                                                    reference.title,
+                                                                    reference.source
+                                                                ));
+                                                            }
+                                                        });
+                                                        active |= ui
+                                                            .interact(
+                                                                ui.min_rect(),
+                                                                ui.id().with("bibliografia"),
+                                                                egui::Sense::click(),
+                                                            )
+                                                            .clicked();
                                                     }
                                                     Block::Task(done, line) => {
                                                         let selected = self.active == i;
@@ -1089,7 +2402,7 @@ impl Editor {
                                                                 ));
                                                                 if ui.small_button("+ Fila").clicked() {
                                                                     rows.push(vec![
-                                                                        String::new();
+                                                                        Cell::new("");
                                                                         rows[0].len()
                                                                     ]);
                                                                     changed = true;
@@ -1100,7 +2413,7 @@ impl Editor {
                                                                         .clicked()
                                                                 {
                                                                     for row in rows.iter_mut() {
-                                                                        row.push(String::new())
+                                                                        row.push(Cell::new(""))
                                                                     }
                                                                     changed = true;
                                                                 }
@@ -1109,7 +2422,7 @@ impl Editor {
                                                                         .last()
                                                                         .unwrap()
                                                                         .iter()
-                                                                        .all(String::is_empty)
+                                                                        .all(|cell| cell.text.is_empty())
                                                                     && ui
                                                                         .small_button("− Fila")
                                                                         .clicked()
@@ -1121,6 +2434,7 @@ impl Editor {
                                                                     && rows.iter().all(|r| {
                                                                         r.last()
                                                                             .unwrap()
+                                                                            .text
                                                                             .is_empty()
                                                                     })
                                                                     && ui
@@ -1131,6 +2445,78 @@ impl Editor {
                                                                         r.pop();
                                                                     }
                                                                     changed = true;
+                                                                }
+                                                                if ui.small_button("Combinar →").clicked() {
+                                                                    let (r, c) = self.active_cell;
+                                                                    if r < rows.len()
+                                                                        && c + 1 < rows[r].len()
+                                                                        && !rows[r][c].hidden
+                                                                    {
+                                                                        let extra =
+                                                                            rows[r][c + 1].text.clone();
+                                                                        if !extra.is_empty() {
+                                                                            rows[r][c]
+                                                                                .text
+                                                                                .push(' ');
+                                                                            rows[r][c]
+                                                                                .text
+                                                                                .push_str(&extra);
+                                                                        }
+                                                                        rows[r][c].colspan +=
+                                                                            rows[r][c + 1].colspan;
+                                                                        rows[r][c + 1].hidden = true;
+                                                                        rows[r][c + 1].text.clear();
+                                                                        changed = true;
+                                                                    }
+                                                                }
+                                                                if ui.small_button("Combinar ↓").clicked() {
+                                                                    let (r, c) = self.active_cell;
+                                                                    if r + 1 < rows.len()
+                                                                        && c < rows[r].len()
+                                                                        && !rows[r][c].hidden
+                                                                    {
+                                                                        let extra = rows[r + 1][c]
+                                                                            .text
+                                                                            .clone();
+                                                                        if !extra.is_empty() {
+                                                                            rows[r][c]
+                                                                                .text
+                                                                                .push(' ');
+                                                                            rows[r][c]
+                                                                                .text
+                                                                                .push_str(&extra);
+                                                                        }
+                                                                        rows[r][c].rowspan +=
+                                                                            rows[r + 1][c].rowspan;
+                                                                        rows[r + 1][c].hidden = true;
+                                                                        rows[r + 1][c].text.clear();
+                                                                        changed = true;
+                                                                    }
+                                                                }
+                                                                if ui.small_button("Separar").clicked() {
+                                                                    let (r, c) = self.active_cell;
+                                                                    if r < rows.len()
+                                                                        && c < rows[r].len()
+                                                                    {
+                                                                        let (rowspan, colspan) = (
+                                                                            rows[r][c].rowspan,
+                                                                            rows[r][c].colspan,
+                                                                        );
+                                                                        for dr in 0..rowspan {
+                                                                            for dc in 0..colspan {
+                                                                                if r + dr < rows.len()
+                                                                                    && c + dc
+                                                                                        < rows[r].len()
+                                                                                {
+                                                                                    rows[r + dr][c + dc]
+                                                                                        .hidden = false;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        rows[r][c].rowspan = 1;
+                                                                        rows[r][c].colspan = 1;
+                                                                        changed = true;
+                                                                    }
                                                                 }
                                                                 tools(ui, &mut action);
                                                             });
@@ -1148,7 +2534,20 @@ impl Editor {
                                                                     rows.iter_mut().enumerate()
                                                                 {
                                                                     ui.horizontal(|ui| {
-                                                                        for cell in row {
+                                                                        for (c, cell) in
+                                                                            row.iter_mut().enumerate()
+                                                                        {
+                                                                            if cell.hidden {
+                                                                                ui.add_space(
+                                                                                    w + 8.,
+                                                                                );
+                                                                                continue;
+                                                                            }
+                                                                            let cell_w = w
+                                                                                * cell.colspan as f32
+                                                                                + (cell.colspan - 1)
+                                                                                    as f32
+                                                                                    * 8.;
                                                                             egui::Frame::new()
                                                                                 .fill(if r == 0 {
                                                                                     look::soft()
@@ -1164,12 +2563,17 @@ impl Editor {
                                                                                 )
                                                                                 .show(ui, |ui| {
                                                                                     let edit = ui.add(
-                                                                                        TextEdit::singleline(cell)
-                                                                                            .frame(false)
-                                                                                            .desired_width(w),
+                                                                                        TextEdit::singleline(
+                                                                                            &mut cell.text,
+                                                                                        )
+                                                                                        .frame(false)
+                                                                                        .desired_width(cell_w),
                                                                                     );
                                                                                     changed |= edit.changed();
-                                                                                    active |= edit.has_focus();
+                                                                                    if edit.has_focus() {
+                                                                                        active = true;
+                                                                                        self.active_cell = (r, c);
+                                                                                    }
                                                                                 });
                                                                         }
                                                                     });
@@ -1181,6 +2585,8 @@ impl Editor {
                                                         width,
                                                         x,
                                                         y,
+                                                        caption,
+                                                        crop,
                                                         texture,
                                                         failed,
                                                     } => {
@@ -1211,6 +2617,37 @@ impl Editor {
                                                                     changed = true;
                                                                 }
                                                                 tools(ui, &mut action);
+                                                            });
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.small("Pie de foto");
+                                                                changed |= ui
+                                                                    .add(
+                                                                        TextEdit::singleline(
+                                                                            caption,
+                                                                        )
+                                                                        .desired_width(260.),
+                                                                    )
+                                                                    .changed();
+                                                                for (index, label) in [
+                                                                    "Recorte izq.",
+                                                                    "arriba",
+                                                                    "der.",
+                                                                    "abajo",
+                                                                ]
+                                                                .iter()
+                                                                .enumerate()
+                                                                {
+                                                                    ui.small(*label);
+                                                                    changed |= ui
+                                                                        .add(
+                                                                            egui::DragValue::new(
+                                                                                &mut crop[index],
+                                                                            )
+                                                                            .range(0.0..=45.0)
+                                                                            .suffix(" %"),
+                                                                        )
+                                                                        .changed();
+                                                                }
                                                             });
                                                         }
                                                         if texture.is_none() && !*failed {
@@ -1250,7 +2687,13 @@ impl Editor {
                                                             let factor = (*width as f32)
                                                                 .min(avail)
                                                                 / size.x.max(1.);
-                                                            let display = size * factor;
+                                                            let mut display = size * factor;
+                                                            display.x *= (1.
+                                                                - (crop[0] + crop[2]) / 100.)
+                                                                .max(0.1);
+                                                            display.y *= (1.
+                                                                - (crop[1] + crop[3]) / 100.)
+                                                                .max(0.1);
                                                             let xmax = (avail - display.x).max(0.);
                                                             let ymin = -(display.y - 24.).max(0.);
                                                             let ymax = content_h;
@@ -1302,11 +2745,29 @@ impl Editor {
                                                                 tex.id(),
                                                                 rect,
                                                                 egui::Rect::from_min_max(
-                                                                    egui::pos2(0., 0.),
-                                                                    egui::pos2(1., 1.),
+                                                                    egui::pos2(
+                                                                        crop[0] / 100.,
+                                                                        crop[1] / 100.,
+                                                                    ),
+                                                                    egui::pos2(
+                                                                        1. - crop[2] / 100.,
+                                                                        1. - crop[3] / 100.,
+                                                                    ),
                                                                 ),
                                                                 egui::Color32::WHITE,
                                                             );
+                                                            if !caption.is_empty() {
+                                                                p.text(
+                                                                    rect.center_bottom()
+                                                                        + vec2(0., 12.),
+                                                                    egui::Align2::CENTER_CENTER,
+                                                                    caption.clone(),
+                                                                    egui::FontId::proportional(
+                                                                        13.,
+                                                                    ),
+                                                                    look::muted(),
+                                                                );
+                                                            }
                                                             if resp.hovered() || resp.dragged() {
                                                                 p.rect_stroke(
                                                                     rect.expand(2.),
@@ -1335,17 +2796,15 @@ impl Editor {
                                         }
                                         // Pie de página pegado al final de la hoja.
                                         ui.add_space((content_h - used).max(10.));
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Página {} de {}",
-                                                    page_index + 1,
-                                                    pages.len()
-                                                ))
-                                                .small()
-                                                .color(look::muted()),
-                                            );
-                                        });
+                                        if !footer.is_empty() {
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    RichText::new(&footer)
+                                                        .small()
+                                                        .color(look::muted()),
+                                                );
+                                            });
+                                        }
                                     },
                                 );
                             });
@@ -1499,7 +2958,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let (_, _, content_w, content_h) = doc.page_geometry(1000.);
                 doc.reflow(ui, content_w, content_h);
-                let (pages, _) = doc.paginate(ui, content_w, content_h);
+                let (pages, _, _) = doc.paginate(ui, 1000.);
                 assert!(pages.len() >= 3, "páginas: {}", pages.len());
                 // Ningún bloque se pierde ni se repite al paginar.
                 let placed: usize = pages.iter().map(Vec::len).sum();

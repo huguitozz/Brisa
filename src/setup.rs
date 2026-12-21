@@ -21,24 +21,70 @@ pub struct Account {
     pub smtp: String,
     pub port: u16,
     pub imap_user: String,
+    /// `password` u `oauth`.
+    pub auth_kind: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_expiry: i64,
+    pub oauth_client_id: String,
+    pub oauth_auth_url: String,
+    pub oauth_token_url: String,
+    pub oauth_scopes: String,
+    pub oauth_redirect: String,
+    pub remember: bool,
+    pub provider: String,
+}
+impl Account {
+    pub fn oauth(&self) -> bool {
+        self.auth_kind == "oauth"
+    }
+    pub fn credential(&self) -> (String, String) {
+        if self.oauth() {
+            (self.email.clone(), self.access_token.clone())
+        } else {
+            (self.imap_user.clone(), self.password.clone())
+        }
+    }
+    pub fn smtp_credential(&self) -> (String, String) {
+        if self.oauth() {
+            (self.email.clone(), self.access_token.clone())
+        } else {
+            (self.email.clone(), self.password.clone())
+        }
+    }
 }
 static SESSIONS: LazyLock<Mutex<HashMap<String, Account>>> = LazyLock::new(Default::default);
 pub fn session(email: &str) -> Option<Account> {
     SESSIONS.lock().ok()?.get(email).cloned()
 }
+pub fn remember_session(account: Account) {
+    if let Ok(mut sessions) = SESSIONS.lock() {
+        sessions.insert(account.email.clone(), account);
+    }
+}
+pub fn forget_session(email: &str) {
+    if let Ok(mut sessions) = SESSIONS.lock() {
+        sessions.remove(email);
+    }
+}
+pub fn connected_accounts() -> Vec<String> {
+    SESSIONS
+        .lock()
+        .map(|sessions| sessions.keys().cloned().collect())
+        .unwrap_or_default()
+}
 impl Account {
     fn verify(&mut self) -> anyhow::Result<()> {
         use lettre::transport::smtp::authentication::Credentials;
-        let mut inbox = match crate::imap::login(
-            &self.imap,
-            993,
-            &self.imap_user,
-            &self.password,
-        ) {
+        crate::account::ensure_fresh(self)?;
+        let mut inbox = match crate::imap::login_account(self) {
             Ok(inbox) => inbox,
-            Err(_) if self.imap == "imap.mail.me.com" && self.imap_user != self.email => {
+            Err(_) if !self.oauth()
+                && self.imap == "imap.mail.me.com"
+                && self.imap_user != self.email =>
+            {
                 self.imap_user = self.email.clone();
-                crate::imap::login(&self.imap, 993, &self.email, &self.password)?
+                crate::imap::login_account(self)?
             }
             Err(e) => return Err(e),
         };
@@ -49,16 +95,21 @@ impl Account {
         } else {
             lettre::SmtpTransport::starttls_relay(&self.smtp)?
         };
-        let smtp = relay
+        let (smtp_user, smtp_secret) = self.smtp_credential();
+        let mut relay = relay
             .port(self.port)
-            .credentials(Credentials::new(self.email.clone(), self.password.clone()))
-            .timeout(Some(Duration::from_secs(18)))
-            .build();
+            .credentials(Credentials::new(smtp_user, smtp_secret))
+            .timeout(Some(Duration::from_secs(18)));
+        if self.oauth() {
+            relay = relay.authentication(vec![
+                lettre::transport::smtp::authentication::Mechanism::Xoauth2,
+            ]);
+        }
+        let smtp = relay.build();
         anyhow::ensure!(smtp.test_connection()?, "No se pudo validar SMTP");
         Ok(())
     }
 }
-#[derive(Default)]
 pub struct Setup {
     pub email: String,
     password: String,
@@ -73,6 +124,41 @@ pub struct Setup {
     provider: Option<Provider>,
     cancel: Arc<AtomicBool>,
     started: Option<f64>,
+    oauth: bool,
+    oauth_client_id: String,
+    oauth_auth_url: String,
+    oauth_token_url: String,
+    oauth_scopes: String,
+    oauth_redirect: String,
+    remember: bool,
+    loaded_for: String,
+}
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            email: String::new(),
+            password: String::new(),
+            imap: String::new(),
+            smtp: String::new(),
+            port587: false,
+            local: false,
+            offline: false,
+            details: false,
+            error: String::new(),
+            waiting: None,
+            provider: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: None,
+            oauth: false,
+            oauth_client_id: String::new(),
+            oauth_auth_url: String::new(),
+            oauth_token_url: String::new(),
+            oauth_scopes: String::new(),
+            oauth_redirect: String::new(),
+            remember: true,
+            loaded_for: String::new(),
+        }
+    }
 }
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> bool {
     ui.label(RichText::new(label).size(14.).color(look::ink()));
@@ -89,13 +175,57 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> 
             } else {
                 ""
             })
-            .char_limit(254)
+            .char_limit(2048)
             .desired_width(ui.available_width() - 22.)
             .margin(egui::Margin::symmetric(10, 9)),
     );
     reply.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 impl Setup {
+    fn prefill(&mut self, db: &Connection) {
+        let email = self.email.trim().to_ascii_lowercase();
+        if email.is_empty() || self.loaded_for == email {
+            return;
+        }
+        self.loaded_for = email.clone();
+        if let Ok(Some(account)) = crate::account::load_config(db, &email) {
+            self.oauth = account.oauth();
+            self.imap = account.imap;
+            self.smtp = account.smtp;
+            self.port587 = account.port == 587;
+            self.oauth_client_id = account.oauth_client_id;
+            self.oauth_auth_url = account.oauth_auth_url;
+            self.oauth_token_url = account.oauth_token_url;
+            self.oauth_scopes = account.oauth_scopes;
+            self.oauth_redirect = account.oauth_redirect;
+            self.remember = account.remember;
+            if let Some(provider) = crate::provider::OPTIONS
+                .iter()
+                .find(|provider| provider.name() == account.provider)
+            {
+                self.provider = Some(*provider);
+            }
+        }
+    }
+    fn apply_oauth_preset(&mut self, provider: Provider) {
+        if let Some((auth, token, scopes)) = provider.oauth() {
+            if self.oauth_auth_url.is_empty() {
+                self.oauth_auth_url = auth.into();
+            }
+            if self.oauth_token_url.is_empty() {
+                self.oauth_token_url = token.into();
+            }
+            if self.oauth_scopes.is_empty() {
+                self.oauth_scopes = scopes.into();
+            }
+        }
+        if provider == Provider::Microsoft {
+            self.oauth = true;
+            if self.oauth_redirect.is_empty() {
+                self.oauth_redirect = "http://localhost".into();
+            }
+        }
+    }
     fn save(&mut self, db: &Connection, address: &str) -> bool {
         match api(db, "/api/account", Some(json!({"me":address}))) {
             Ok(_) => true,
@@ -141,8 +271,21 @@ impl Setup {
         } else {
             provider.servers()
         };
-        if imap.is_empty() || smtp.is_empty() || self.password.trim().is_empty() {
-            self.error = "Completa los servidores y la contraseña de aplicación.".into();
+        if imap.is_empty() || smtp.is_empty() {
+            self.error = "Completa los servidores IMAP y SMTP.".into();
+            return false;
+        }
+        if self.oauth {
+            if self.oauth_client_id.trim().is_empty()
+                || self.oauth_auth_url.trim().is_empty()
+                || self.oauth_token_url.trim().is_empty()
+                || self.oauth_scopes.trim().is_empty()
+            {
+                self.error = "Completa el Client ID y los datos OAuth.".into();
+                return false;
+            }
+        } else if self.password.trim().is_empty() {
+            self.error = "Introduce la contraseña de aplicación.".into();
             return false;
         }
         let mut account = Account {
@@ -156,6 +299,15 @@ impl Setup {
             imap: imap.into(),
             smtp: smtp.into(),
             port,
+            auth_kind: if self.oauth { "oauth" } else { "password" }.into(),
+            oauth_client_id: self.oauth_client_id.trim().into(),
+            oauth_auth_url: self.oauth_auth_url.trim().into(),
+            oauth_token_url: self.oauth_token_url.trim().into(),
+            oauth_scopes: self.oauth_scopes.trim().into(),
+            oauth_redirect: self.oauth_redirect.trim().into(),
+            remember: self.remember,
+            provider: provider.name().into(),
+            ..Default::default()
         };
         if matches!(provider, Provider::Gmail | Provider::Yahoo | Provider::Aol) {
             account.password.retain(|c| !c.is_whitespace());
@@ -170,8 +322,12 @@ impl Setup {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Cancelado".into());
                 }
-                account.verify().map_err(|_| {
-                    "No se pudo validar la conexión IMAP y SMTP. Comprueba la red y los ajustes de tu cuenta.".to_string()
+                if account.oauth() {
+                    crate::account::authorize(&mut account)
+                        .map_err(|error| error.to_string())?;
+                }
+                account.verify().map_err(|error| {
+                    format!("No se pudo validar la conexión IMAP y SMTP: {error}")
                 })?;
                 Ok(account)
             })();
@@ -186,10 +342,18 @@ impl Setup {
                 Ok(Ok(account)) => {
                     self.waiting = None;
                     if self.save(db, &account.email) {
-                        SESSIONS
-                            .lock()
-                            .unwrap()
-                            .insert(account.email.clone(), account);
+                        if let Err(error) = crate::account::save_config(db, &account) {
+                            self.error = error.to_string();
+                        } else if account.remember {
+                            if let Err(error) = crate::account::save_secret(&account) {
+                                self.error = format!(
+                                    "La cuenta funciona, pero no se pudo guardar en el llavero del sistema: {error}"
+                                );
+                            }
+                        } else {
+                            let _ = crate::account::delete_secret(&account.email);
+                        }
+                        remember_session(account);
                         return Some(true);
                     }
                 }
@@ -200,10 +364,11 @@ impl Setup {
                 Err(mpsc::TryRecvError::Empty) => {}
                 _ => {
                     self.waiting = None;
-                    self.error="No se pudo conectar. Revisa los servidores, la red y la contraseña de aplicación.".into();
+                    self.error="No se pudo conectar. Revisa los servidores, la red y las credenciales.".into();
                 }
             }
         }
+        self.prefill(db);
         let mut result = None;
         let now = ctx.input(|i| i.time);
         let p = crate::motion(ctx, *self.started.get_or_insert(now), 0.48);
@@ -226,7 +391,7 @@ impl Setup {
             ui.label(RichText::new("Elige cómo quieres usar el correo en este equipo.").color(look::muted()));
             ui.add_space(6.);
             if self.waiting.is_some(){
-                ui.spinner();ui.label("Comprobando IMAP y SMTP…");
+                ui.spinner();ui.label("Autorizando y comprobando IMAP y SMTP…");
                 if ui.button("Cancelar").clicked(){self.cancel.store(true,Ordering::Release);self.waiting=None;}
                 return;
             }
@@ -263,7 +428,7 @@ impl Setup {
                     egui::ComboBox::from_id_salt("proveedor").width(275.).selected_text(selected.name()).show_ui(ui,|ui|{
                         for p in crate::provider::OPTIONS{ui.selectable_value(&mut selected,p,p.name());}
                     });
-                    if self.provider!=Some(selected){self.provider=Some(selected);self.password.clear();self.error.clear();}
+                    if self.provider!=Some(selected){self.provider=Some(selected);self.password.clear();self.error.clear();self.apply_oauth_preset(selected);}
                     let (steps,link)=selected.help();
                     ui.label(steps);
                     if !link.is_empty(){ui.hyperlink_to("Abrir instrucciones o ajustes oficiales",link);}
@@ -277,8 +442,27 @@ impl Setup {
                         let (i,s,p)=selected.servers();
                         ui.label(RichText::new(format!("{i} · 993   /   {s} · {p}")).size(13.).color(look::muted()));
                     }
-                    enter=field(ui,"Contraseña de aplicación",&mut self.password,true);
-                    ui.label(RichText::new("Las contraseñas solo se conservan durante esta sesión.").size(13.));
+                    ui.horizontal(|ui|{
+                        ui.radio_value(&mut self.oauth,false,"Contraseña de aplicación");
+                        ui.radio_value(&mut self.oauth,true,"OAuth 2.0");
+                    });
+                    if self.oauth{
+                        self.apply_oauth_preset(selected);
+                        enter=field(ui,"Client ID público de OAuth",&mut self.oauth_client_id,false);
+                        field(ui,"URL de autorización",&mut self.oauth_auth_url,false);
+                        field(ui,"URL de token",&mut self.oauth_token_url,false);
+                        field(ui,"Permisos (scopes)",&mut self.oauth_scopes,false);
+                        field(ui,"Retorno local (opcional)",&mut self.oauth_redirect,false);
+                        ui.label(RichText::new("Se abrirá el navegador. Brisa usa Authorization Code + PKCE y no necesita secreto de cliente.").size(13.).color(look::muted()));
+                    }else{
+                        enter=field(ui,"Contraseña de aplicación",&mut self.password,true);
+                    }
+                    ui.checkbox(&mut self.remember,"Recordar la sesión en el llavero del sistema");
+                    ui.label(RichText::new(if self.remember{
+                        "La contraseña o el token se guardarán en Windows Credential Manager o Secret Service, nunca en la base de Brisa."
+                    }else{
+                        "Las credenciales solo se conservarán durante esta sesión."
+                    }).size(13.).color(look::muted()));
                 }
                 if !self.error.is_empty(){ui.colored_label(look::text(C::from_rgb(185,42,60)),&self.error);}
                 ui.add_space(3.);

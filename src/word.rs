@@ -42,14 +42,25 @@ fn add_picture(
     attrs: &Regex,
     html: &str,
     out: &mut String,
-) -> Result<()> {
+    rel_id: usize,
+) -> Result<String> {
     let mut width = None;
     let mut src = "";
+    let mut caption = String::new();
+    let mut crop = [0f32; 4];
     for a in attrs.captures_iter(html) {
         let v = (2..=4).find_map(|i| a.get(i)).unwrap().as_str();
         match &a[1] {
             "width" => width = v.parse::<u32>().ok(),
             "src" => src = v,
+            "data-caption" => {
+                caption = html_escape::decode_html_entities(v).into_owned()
+            }
+            "data-crop" => {
+                for (slot, part) in crop.iter_mut().zip(v.split(',')) {
+                    *slot = part.parse::<f32>().unwrap_or(0.).clamp(0., 45.);
+                }
+            }
             _ => (),
         }
     }
@@ -57,10 +68,28 @@ fn add_picture(
         .strip_prefix("data:image/png;base64,")
         .or_else(|| src.strip_prefix("data:image/jpeg;base64,"))
     else {
-        return Ok(());
+        return Ok(String::new());
     };
     let bytes = B64.decode(encoded).context("Imagen dañada.")?;
     let (ext, w, h) = dimensions(&bytes).context("Imagen no compatible o demasiado grande.")?;
+    let (bytes, ext, w, h) = if crop.iter().any(|value| *value > 0.) {
+        let image = image::load_from_memory(&bytes)?;
+        let x = (w as f32 * crop[0] / 100.) as u32;
+        let y = (h as f32 * crop[1] / 100.) as u32;
+        let crop_w = ((w as f32 * (100. - crop[0] - crop[2]) / 100.) as u32).max(1);
+        let crop_h = ((h as f32 * (100. - crop[1] - crop[3]) / 100.) as u32).max(1);
+        let cropped = image.crop_imm(x, y, crop_w.min(w - x), crop_h.min(h - y));
+        let mut encoded = Cursor::new(Vec::new());
+        let format = if ext == "png" {
+            image::ImageFormat::Png
+        } else {
+            image::ImageFormat::Jpeg
+        };
+        cropped.write_to(&mut encoded, format)?;
+        (encoded.into_inner(), ext, cropped.width(), cropped.height())
+    } else {
+        (bytes, ext, w, h)
+    };
     let id = pictures.len() + 1;
     ensure!(id <= 512, "Demasiadas imágenes en el documento.");
     let filename = format!("media/image{id}.{ext}");
@@ -69,8 +98,8 @@ fn add_picture(
     let scale = (width.unwrap_or(w).clamp(1, 600) as f64 / w as f64).min(840.0 / h as f64);
     let cx = (scale * w as f64 * 9525.).round().max(1.) as u64;
     let cy = (scale * h as f64 * 9525.).round().max(1.) as u64;
-    out.push_str(&format!(r#"<w:r><w:drawing><wp:inline><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Imagen {id}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="Imagen {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#));
-    Ok(())
+    out.push_str(&format!(r#"<w:r><w:drawing><wp:inline><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Imagen {id}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="Imagen {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#));
+    Ok(caption)
 }
 
 fn checkbox(out: &mut String, on: bool, id: u32) {
@@ -98,6 +127,10 @@ struct Style {
     vertical: &'static str,
     line: u16,
     highlight: bool,
+    link_rel: String,
+    link_anchor: String,
+    footnote: usize,
+    change: u8,
 }
 fn block(tag: &str) -> bool {
     matches!(
@@ -198,6 +231,19 @@ impl Style {
             return;
         }
         self.paragraph(out, open);
+        if !self.link_rel.is_empty() {
+            out.push_str(&format!(r#"<w:hyperlink r:id="{}">"#, self.link_rel));
+        } else if !self.link_anchor.is_empty() {
+            out.push_str(&format!(
+                r#"<w:hyperlink w:anchor="{}">"#,
+                html_escape::encode_double_quoted_attribute(&self.link_anchor)
+            ));
+        }
+        match self.change {
+            1 => out.push_str(r#"<w:ins w:id="1" w:author="Brisa" w:date="2026-01-01T00:00:00Z">"#),
+            2 => out.push_str(r#"<w:del w:id="2" w:author="Brisa" w:date="2026-01-01T00:00:00Z">"#),
+            _ => {}
+        }
         out.push_str("<w:r><w:rPr>");
         if !self.font.is_empty() {
             out.push_str(&format!(
@@ -229,13 +275,35 @@ impl Style {
         if self.underline {
             out.push_str(r#"<w:u w:val="single"/>"#)
         }
-        out.push_str(r#"</w:rPr><w:t xml:space="preserve">"#);
+        out.push_str("</w:rPr>");
         let mut decoded = html_escape::decode_html_entities(s).into_owned();
         decoded.retain(|c| {
             matches!(c, '\n' | '\r' | '\t') || (c >= ' ' && c != '\u{ffff}' && c != '\u{fffe}')
         });
-        out.push_str(&escape(&decoded));
-        out.push_str("</w:t></w:r>");
+        if self.change == 2 {
+            out.push_str(r#"<w:delText xml:space="preserve">"#);
+            out.push_str(&escape(&decoded));
+            out.push_str("</w:delText>");
+        } else {
+            out.push_str(r#"<w:t xml:space="preserve">"#);
+            out.push_str(&escape(&decoded));
+            out.push_str("</w:t>");
+        }
+        if self.footnote != 0 {
+            out.push_str(&format!(
+                r#"<w:footnoteReference w:id="{}"/>"#,
+                self.footnote
+            ));
+        }
+        out.push_str("</w:r>");
+        match self.change {
+            1 => out.push_str("</w:ins>"),
+            2 => out.push_str("</w:del>"),
+            _ => {}
+        }
+        if !self.link_rel.is_empty() || !self.link_anchor.is_empty() {
+            out.push_str("</w:hyperlink>");
+        }
     }
 }
 
@@ -246,17 +314,137 @@ fn finish(out: &mut String, open: &mut bool) {
     }
 }
 
+fn parse_meta(source: &str) -> serde_json::Value {
+    for marker in ["<!--brisa-meta:", "<!--brisa-page:"] {
+        if let Some(rest) = source.split(marker).nth(1) {
+            if let Some((encoded, _)) = rest.split_once("-->") {
+                if let Ok(bytes) = B64.decode(encoded.trim()) {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        return if marker.contains("page") {
+                            serde_json::json!({"setup":value})
+                        } else {
+                            value
+                        };
+                    }
+                }
+            }
+        }
+    }
+    serde_json::json!({})
+}
+
+fn sect_pr(setup: &crate::canvas::PageSetup, header_rel: &str, footer_rel: &str) -> String {
+    let (width_mm, height_mm) = setup.dimensions_mm();
+    let twips = |mm: f32| (mm * 1440. / 25.4).round() as i64;
+    let margin = twips(setup.margin_mm);
+    let format = match setup.number_format.as_str() {
+        "roman" => "lowerRoman",
+        "alpha" => "lowerLetter",
+        _ => "decimal",
+    };
+    format!(
+        r#"<w:sectPr><w:headerReference w:type="default" r:id="{header_rel}"/><w:footerReference w:type="default" r:id="{footer_rel}"/><w:pgSz w:w="{}" w:h="{}" w:orient="{}"/><w:pgMar w:top="{margin}" w:right="{margin}" w:bottom="{margin}" w:left="{margin}" w:header="720" w:footer="720"/><w:pgNumType w:start="{}" w:fmt="{format}"/></w:sectPr>"#,
+        twips(width_mm),
+        twips(height_mm),
+        if setup.landscape { "landscape" } else { "portrait" },
+        setup.number_start
+    )
+}
+
+fn header_footer_xml(root: &str, template: &str, is_footer: bool) -> String {
+    let mut out = format!(
+        r#"<w:{root} xmlns:w="{WORD}" xmlns:r="{REL_NS}"><w:p><w:pPr><w:jc w:val="center"/></w:pPr>"#
+    );
+    let mut rest = template;
+    loop {
+        let next = ["{page}", "{pages}", "{title}", "{date}"]
+            .iter()
+            .filter_map(|mark| rest.find(mark).map(|at| (at, *mark)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, mark)) = next else {
+            if !rest.is_empty() {
+                out.push_str(&format!(
+                    r#"<w:r><w:t xml:space="preserve">{}</w:t></w:r>"#,
+                    escape(rest)
+                ));
+            }
+            break;
+        };
+        if at > 0 {
+            out.push_str(&format!(
+                r#"<w:r><w:t xml:space="preserve">{}</w:t></w:r>"#,
+                escape(&rest[..at])
+            ));
+        }
+        match mark {
+            "{page}" | "{pages}" => {
+                let field = if mark == "{page}" { "PAGE" } else { "NUMPAGES" };
+                out.push_str(&format!(
+                    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> {field} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+                ));
+            }
+            "{date}" => {
+                out.push_str(&format!(
+                    r#"<w:r><w:t>{}</w:t></w:r>"#,
+                    chrono::Local::now().format("%d/%m/%Y")
+                ));
+            }
+            _ => {}
+        }
+        rest = &rest[at + mark.len()..];
+    }
+    let _ = is_footer;
+    out.push_str(&format!("</w:p></w:{root}>"));
+    out
+}
+
 fn pack(source: &str) -> Result<String> {
     ensure!(source.len() <= MAX, "El HTML supera los 10 MiB.");
     let token = Regex::new(r#"(?s)<(?:[^<>"']|"[^"]*"|'[^']*')*>|[^<]+|<"#)?;
-    let attrs = Regex::new(r#"([a-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)?;
+    let attrs = Regex::new(r#"([A-Za-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)?;
+    let meta = parse_meta(source);
+    let mut setup = crate::canvas::PageSetup::from_json_public(&meta["setup"]);
     let mut p = Style::default();
-    let mut stack: Vec<(String, Style)> = vec![];
+    // Pila: etiqueta, estilo previo, marcador/comentario abierto si lo hay.
+    let mut stack: Vec<(String, Style, Option<(String, usize)>)> = vec![];
     let mut lists: Vec<Option<usize>> = vec![];
     let mut open = false;
-    let mut pictures = Vec::new();
-    let mut table = None;
+    let mut pictures: Vec<(usize, Picture)> = Vec::new();
+    let mut relationships: Vec<(usize, String, String, bool)> = Vec::new();
+    let mut next_rel = 1usize;
+    let header_rel = next_rel;
+    next_rel += 1;
+    relationships.push((
+        header_rel,
+        format!("{REL_NS}/header"),
+        "header1.xml".into(),
+        false,
+    ));
+    let footer_rel = next_rel;
+    next_rel += 1;
+    relationships.push((
+        footer_rel,
+        format!("{REL_NS}/footer"),
+        "footer1.xml".into(),
+        false,
+    ));
+    let mut footnotes: Vec<String> = Vec::new();
+    let mut table: Option<(usize, usize, Vec<usize>)> = None; // posición, columna, rowspan pendiente
     let mut task_id = 0;
+    let mut bookmark_id = 0usize;
+    let headings: Vec<(usize, String)> = Regex::new(r"(?s)<h([1-6])[^>]*>(.*?)</h[1-6]>")?
+        .captures_iter(source)
+        .map(|capture| {
+            let text = Regex::new(r"<[^>]*>")
+                .unwrap()
+                .replace_all(&capture[2], "");
+            (
+                capture[1].parse::<usize>().unwrap_or(1),
+                html_escape::decode_html_entities(&text).trim().to_owned(),
+            )
+        })
+        .filter(|(_, title)| !title.is_empty())
+        .collect();
     let mut out = format!(
         r#"<w:document xmlns:w="{WORD}" xmlns:r="{REL_NS}" xmlns:a="{DRAWING}" xmlns:wp="{WP}" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:w14="{W14}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#
     );
@@ -276,23 +464,45 @@ fn pack(source: &str) -> Result<String> {
             }
             continue;
         }
-        let raw = s[1..s.len() - 1]
-            .trim()
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        let tag = raw
+        let raw = s[1..s.len() - 1].trim().trim_end_matches('/');
+        let tag_owned = raw
             .trim_start_matches('/')
             .split_whitespace()
             .next()
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let tag = tag_owned.as_str();
+        let attr = |name: &str| {
+            attrs.captures_iter(raw).find_map(|capture| {
+                capture[1].eq_ignore_ascii_case(name).then(|| {
+                    html_escape::decode_html_entities(
+                        (2..=4).find_map(|i| capture.get(i)).unwrap().as_str(),
+                    )
+                    .into_owned()
+                })
+            })
+        };
         if tag.is_empty() || tag.starts_with('!') {
             continue;
         }
         if raw.starts_with('/') {
-            if let Some(pos) = stack.iter().rposition(|(name, _)| name == tag) {
+            if let Some(pos) = stack.iter().rposition(|(name, _, _)| name == tag) {
                 while stack.len() > pos {
-                    let (name, old) = stack.pop().unwrap();
+                    let (name, old, marker) = stack.pop().unwrap();
                     if !p.ignore {
+                        if let Some((kind, id)) = &marker {
+                            if open {
+                                if kind == "bookmark" {
+                                    out.push_str(&format!(
+                                        r#"<w:bookmarkEnd w:id="{id}"/>"#
+                                    ));
+                                } else if kind == "comment" {
+                                    out.push_str(&format!(
+                                        r#"<w:commentRangeEnd w:id="{id}"/><w:r><w:commentReference w:id="{id}"/></w:r>"#
+                                    ));
+                                }
+                            }
+                        }
                         if name == "p" {
                             p.paragraph(&mut out, &mut open)
                         }
@@ -306,9 +516,24 @@ fn pack(source: &str) -> Result<String> {
                                 }
                                 out.push_str("</w:tc>");
                             }
-                            "tr" if table.is_some() => out.push_str("</w:tr>"),
+                            "tr" if table.is_some() => {
+                                if let Some((_, col, pending)) = &mut table {
+                                    while *col < pending.len() {
+                                        if pending[*col] > 0 {
+                                            out.push_str(
+                                                "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>",
+                                            );
+                                        }
+                                        *col += 1;
+                                    }
+                                    for slot in pending.iter_mut() {
+                                        *slot = slot.saturating_sub(1);
+                                    }
+                                }
+                                out.push_str("</w:tr>");
+                            }
                             "table" => {
-                                if let Some(pos) = table.take() {
+                                if let Some((pos, _, _)) = table.take() {
                                     let count = out[pos..]
                                         .split("</w:tr>")
                                         .next()
@@ -335,13 +560,128 @@ fn pack(source: &str) -> Result<String> {
         }
         if tag == "img" && !p.ignore {
             p.paragraph(&mut out, &mut open);
-            add_picture(&mut pictures, &attrs, s, &mut out)?;
+            let rel = next_rel;
+            next_rel += 1;
+            let before = pictures.len();
+            let mut raw_pictures = Vec::new();
+            let caption = add_picture(&mut raw_pictures, &attrs, s, &mut out, rel)?;
+            if pictures.len() == before && !raw_pictures.is_empty() {
+                let picture = raw_pictures.remove(0);
+                relationships.push((
+                    rel,
+                    format!("{REL_NS}/image"),
+                    picture.filename.clone(),
+                    false,
+                ));
+                pictures.push((rel, picture));
+            }
+            if !caption.is_empty() {
+                finish(&mut out, &mut open);
+                let mut caption_style = Style::default();
+                caption_style.align = "center".into();
+                caption_style.size = 20;
+                caption_style.color = "5a6a86".into();
+                caption_style.text(&mut out, &mut open, &caption);
+                finish(&mut out, &mut open);
+            }
             continue;
         }
         if tag == "br" {
             if !p.ignore {
                 p.paragraph(&mut out, &mut open);
                 out.push_str("<w:r><w:br/></w:r>")
+            }
+            continue;
+        }
+        if tag == "hr" && attr("data-brisa-section").is_some() {
+            if !p.ignore {
+                finish(&mut out, &mut open);
+                out.push_str("<w:p><w:pPr>");
+                out.push_str(&sect_pr(
+                    &setup,
+                    &format!("rId{header_rel}"),
+                    &format!("rId{footer_rel}"),
+                ));
+                out.push_str("</w:pPr></w:p>");
+                if let Some(encoded) = attr("data-brisa-section") {
+                    if let Ok(bytes) = B64.decode(encoded) {
+                        if let Ok(value) =
+                            serde_json::from_slice::<serde_json::Value>(&bytes)
+                        {
+                            setup = crate::canvas::PageSetup::from_json_public(&value);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if tag == "nav" && attr("data-brisa-toc").is_some() {
+            if !p.ignore {
+                finish(&mut out, &mut open);
+                let mut title = Style::default();
+                title.bold = true;
+                title.size = 32;
+                title.text(&mut out, &mut open, "Índice");
+                finish(&mut out, &mut open);
+                // Campo TOC actualizable + entradas estáticas para lectores
+                // que no actualizan campos al abrir.
+                out.push_str(r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#);
+                for (level, heading) in &headings {
+                    let slug: String = heading
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .map(|c| match c {
+                        'á' | 'à' | 'ä' | 'â' => 'a',
+                        'é' | 'è' | 'ë' | 'ê' => 'e',
+                        'í' | 'ì' | 'ï' | 'î' => 'i',
+                        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+                        'ú' | 'ù' | 'ü' | 'û' => 'u',
+                        'ñ' => 'n',
+                        'ç' => 'c',
+                        c if c.is_ascii_alphanumeric() => c,
+                        _ => '-',
+                    })
+                        .collect::<String>()
+                        .split('-')
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    let mut entry = Style::default();
+                    entry.link_anchor = slug;
+                    entry.underline = true;
+                    entry.color = "245ce5".into();
+                    entry.text(
+                        &mut out,
+                        &mut open,
+                        &format!("{}{}", "    ".repeat(level.saturating_sub(1)), heading),
+                    );
+                    finish(&mut out, &mut open);
+                }
+                out.push_str(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
+            }
+            continue;
+        }
+        if tag == "section" && attr("data-brisa-bibliography").is_some() {
+            if !p.ignore {
+                finish(&mut out, &mut open);
+                let mut title = Style::default();
+                title.bold = true;
+                title.size = 32;
+                title.text(&mut out, &mut open, "Bibliografía");
+                finish(&mut out, &mut open);
+                if let Some(refs) = meta["references"].as_array() {
+                    for reference in refs {
+                        let line = format!(
+                            "{} ({}) {}. {}",
+                            reference["author"].as_str().unwrap_or_default(),
+                            reference["year"].as_str().unwrap_or_default(),
+                            reference["title"].as_str().unwrap_or_default(),
+                            reference["source"].as_str().unwrap_or_default()
+                        );
+                        Style::default().text(&mut out, &mut open, &line);
+                        finish(&mut out, &mut open);
+                    }
+                }
             }
             continue;
         }
@@ -371,7 +711,7 @@ fn pack(source: &str) -> Result<String> {
             continue;
         }
         ensure!(stack.len() < 128, "El HTML tiene demasiados niveles.");
-        stack.push((tag.to_string(), p.clone()));
+        stack.push((tag.to_string(), p.clone(), None));
         if matches!(tag, "style" | "script" | "head" | "template") {
             p.ignore = true
         }
@@ -380,6 +720,62 @@ fn pack(source: &str) -> Result<String> {
         }
         if block(tag) {
             finish(&mut out, &mut open)
+        }
+        // Enlaces, marcadores, comentarios, notas y cambios.
+        if tag == "a" {
+            if let Some(href) = attr("href") {
+                if crate::editor::valid_link(&href) {
+                    if let Some(anchor) = href.strip_prefix('#') {
+                        p.link_anchor = anchor.to_owned();
+                    } else {
+                        let rel = next_rel;
+                        next_rel += 1;
+                        relationships.push((
+                            rel,
+                            format!("{REL_NS}/hyperlink"),
+                            href,
+                            true,
+                        ));
+                        p.link_rel = format!("rId{rel}");
+                    }
+                    p.underline = true;
+                    p.color = "245ce5".into();
+                }
+            }
+            if let Some(name) = attr("id").or_else(|| attr("name")) {
+                bookmark_id += 1;
+                p.paragraph(&mut out, &mut open);
+                out.push_str(&format!(
+                    r#"<w:bookmarkStart w:id="{bookmark_id}" w:name="{}"/>"#,
+                    html_escape::encode_double_quoted_attribute(&name)
+                ));
+                if let Some(last) = stack.last_mut() {
+                    last.2 = Some(("bookmark".into(), bookmark_id));
+                }
+            }
+        }
+        if let Some(comment_id) = attr("data-comment") {
+            let numeric = meta["comments"]
+                .as_array()
+                .and_then(|comments| {
+                    comments
+                        .iter()
+                        .position(|comment| comment["id"].as_str() == Some(&comment_id))
+                })
+                .map(|index| index + 1)
+                .unwrap_or(1);
+            p.paragraph(&mut out, &mut open);
+            out.push_str(&format!(r#"<w:commentRangeStart w:id="{numeric}"/>"#));
+            p.highlight = true;
+            if let Some(last) = stack.last_mut() {
+                last.2 = Some(("comment".into(), numeric));
+            }
+        }
+        if tag == "sup" {
+            if let Some(note) = attr("data-footnote") {
+                footnotes.push(note);
+                p.footnote = footnotes.len() + 1;
+            }
         }
         match tag {
             "table" => {
@@ -391,11 +787,51 @@ fn pack(source: &str) -> Result<String> {
                     ));
                 }
                 out.push_str("</w:tblBorders></w:tblPr>");
-                table = Some(out.len());
+                table = Some((out.len(), 0, Vec::new()));
             }
-            "tr" if table.is_some() => out.push_str("<w:tr>"),
+            "tr" if table.is_some() => {
+                out.push_str("<w:tr>");
+                if let Some((_, col, _)) = &mut table {
+                    *col = 0;
+                }
+            }
             "td" | "th" if table.is_some() => {
+                let rowspan = attr("rowspan")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 50);
+                let colspan = attr("colspan")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 12);
+                if let Some((_, col, pending)) = &mut table {
+                    while pending.get(*col).copied().unwrap_or(0) > 0 {
+                        out.push_str(
+                            "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>",
+                        );
+                        *col += 1;
+                    }
+                    if pending.len() < *col + colspan {
+                        pending.resize(*col + colspan, 0);
+                    }
+                    if rowspan > 1 {
+                        for slot in pending.iter_mut().skip(*col).take(colspan) {
+                            *slot = rowspan - 1;
+                        }
+                    }
+                    *col += colspan;
+                }
                 out.push_str("<w:tc>");
+                if colspan > 1 || rowspan > 1 {
+                    out.push_str("<w:tcPr>");
+                    if colspan > 1 {
+                        out.push_str(&format!(r#"<w:gridSpan w:val="{colspan}"/>"#));
+                    }
+                    if rowspan > 1 {
+                        out.push_str(r#"<w:vMerge w:val="restart"/>"#);
+                    }
+                    out.push_str("</w:tcPr>");
+                }
                 if tag == "th" {
                     p.bold = true;
                 }
@@ -406,7 +842,17 @@ fn pack(source: &str) -> Result<String> {
             "b" | "strong" => p.bold = true,
             "i" | "em" => p.italic = true,
             "u" => p.underline = true,
-            "s" | "del" | "strike" => p.strike = true,
+            "s" | "strike" => p.strike = true,
+            "ins" => {
+                p.change = 1;
+                p.underline = true;
+                p.color = "148246".into();
+            }
+            "del" => {
+                p.change = 2;
+                p.strike = true;
+                p.color = "c34030".into();
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let n = tag.as_bytes()[1] - b'1';
                 p.level = Some(n);
@@ -427,16 +873,16 @@ fn pack(source: &str) -> Result<String> {
             }
             _ => (),
         }
-        for a in attrs.captures_iter(&raw) {
+        for a in attrs.captures_iter(raw) {
             let v = (2..=4).find_map(|i| a.get(i)).unwrap().as_str();
-            if &a[1] == "style" {
+            if a[1].eq_ignore_ascii_case("style") {
                 for pair in v.split(';') {
                     if let Some((key, val)) = pair.split_once(':') {
                         p.attr(key.trim(), val.trim())
                     }
                 }
             } else {
-                p.attr(&a[1], v)
+                p.attr(&a[1].to_ascii_lowercase(), v)
             }
         }
     }
@@ -445,43 +891,118 @@ fn pack(source: &str) -> Result<String> {
     if out.ends_with("<w:body>") || out.ends_with("</w:tbl>") {
         out.push_str("<w:p/>")
     }
+    out.push_str(&sect_pr(
+        &setup,
+        &format!("rId{header_rel}"),
+        &format!("rId{footer_rel}"),
+    ));
     out.push_str("</w:body></w:document>");
     ensure!(out.len() <= MAX, "El documento supera los 10 MiB.");
+
+    let comments = meta["comments"].as_array().cloned().unwrap_or_default();
+    let mut types = String::from(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>"#,
+    );
+    if !footnotes.is_empty() {
+        types.push_str(r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#);
+        let rel = next_rel;
+        next_rel += 1;
+        relationships.push((rel, format!("{REL_NS}/footnotes"), "footnotes.xml".into(), false));
+    }
+    if !comments.is_empty() {
+        types.push_str(r#"<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>"#);
+        let rel = next_rel;
+        next_rel += 1;
+        relationships.push((rel, format!("{REL_NS}/comments"), "comments.xml".into(), false));
+    }
+    types.push_str("</Types>");
+
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, data) in [
-        ("[Content_Types].xml", TYPES),
-        ("_rels/.rels", RELS),
-        ("word/document.xml", out.as_str()),
-    ] {
+    let mut write_part = |zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+                          name: &str,
+                          data: &[u8]|
+     -> Result<()> {
         zip.start_file(
             name,
             FileOptions::default().compression_method(CompressionMethod::Deflated),
         )?;
-        zip.write_all(data.as_bytes())?;
-    }
-    if !pictures.is_empty() {
-        let mut rels = String::from(
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-        );
-        for (index, picture) in pictures.into_iter().enumerate() {
-            rels.push_str(&format!(
-                r#"<Relationship Id="rId{}" Type="{REL_NS}/image" Target="{}"/>"#,
-                index + 1,
-                picture.filename
+        zip.write_all(data)?;
+        Ok(())
+    };
+    write_part(&mut zip, "[Content_Types].xml", types.as_bytes())?;
+    write_part(&mut zip, "_rels/.rels", RELS.as_bytes())?;
+    write_part(&mut zip, "word/document.xml", out.as_bytes())?;
+    write_part(
+        &mut zip,
+        "word/header1.xml",
+        header_footer_xml("hdr", &setup.header, false).as_bytes(),
+    )?;
+    write_part(
+        &mut zip,
+        "word/footer1.xml",
+        header_footer_xml("ftr", &setup.footer, true).as_bytes(),
+    )?;
+    if !footnotes.is_empty() {
+        let mut xml = format!(r#"<w:footnotes xmlns:w="{WORD}" xmlns:r="{REL_NS}">"#);
+        xml.push_str(r#"<w:footnote w:type="separator" w:id="0"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="1"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#);
+        for (index, note) in footnotes.iter().enumerate() {
+            xml.push_str(&format!(
+                r#"<w:footnote w:id="{}"><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:footnote>"#,
+                index + 2,
+                escape(note)
             ));
-            zip.start_file(
-                format!("word/{}", picture.filename),
-                FileOptions::default().compression_method(CompressionMethod::Stored),
-            )?;
-            zip.write_all(&picture.bytes)?;
         }
-        rels.push_str("</Relationships>");
-        zip.start_file("word/_rels/document.xml.rels", FileOptions::default())?;
-        zip.write_all(rels.as_bytes())?;
+        xml.push_str("</w:footnotes>");
+        write_part(&mut zip, "word/footnotes.xml", xml.as_bytes())?;
     }
+    if !comments.is_empty() {
+        let mut xml = format!(r#"<w:comments xmlns:w="{WORD}" xmlns:r="{REL_NS}">"#);
+        for (index, comment) in comments.iter().enumerate() {
+            let mut text = comment["text"].as_str().unwrap_or_default().to_owned();
+            if let Some(replies) = comment["replies"].as_array() {
+                for reply in replies {
+                    if let Some(reply) = reply.as_str() {
+                        text.push_str(&format!("\n↳ {reply}"));
+                    }
+                }
+            }
+            xml.push_str(&format!(
+                r#"<w:comment w:id="{}" w:author="{}" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:comment>"#,
+                index + 1,
+                html_escape::encode_double_quoted_attribute(
+                    comment["author"].as_str().unwrap_or("Brisa")
+                ),
+                escape(&text)
+            ));
+        }
+        xml.push_str("</w:comments>");
+        write_part(&mut zip, "word/comments.xml", xml.as_bytes())?;
+    }
+    for (_, picture) in &pictures {
+        zip.start_file(
+            format!("word/{}", picture.filename),
+            FileOptions::default().compression_method(CompressionMethod::Stored),
+        )?;
+        zip.write_all(&picture.bytes)?;
+    }
+    let mut rels = String::from(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (id, kind, target, external) in relationships {
+        rels.push_str(&format!(
+            r#"<Relationship Id="rId{id}" Type="{kind}" Target="{}"{} />"#,
+            html_escape::encode_double_quoted_attribute(&target),
+            if external {
+                r#" TargetMode="External""#
+            } else {
+                ""
+            }
+        ));
+    }
+    rels.push_str("</Relationships>");
+    write_part(&mut zip, "word/_rels/document.xml.rels", rels.as_bytes())?;
     Ok(B64.encode(zip.finish()?.into_inner()))
 }
-
 fn prop<'a, 'b>(node: roxmltree::Node<'a, 'b>, key: &str) -> &'a str {
     node.children()
         .find(|c| c.has_tag_name((WORD, key)))
@@ -551,8 +1072,41 @@ fn import_picture(
         .map(|emu| emu / 9525)
         .unwrap_or(w as u64)
         .clamp(1, 1200);
+    let crop = node
+        .descendants()
+        .find(|n| n.has_tag_name((DRAWING, "srcRect")))
+        .map(|n| {
+            ["l", "t", "r", "b"]
+                .iter()
+                .map(|key| {
+                    n.attribute(*key)
+                        .and_then(|value| value.parse::<f32>().ok())
+                        .unwrap_or(0.)
+                        / 1000.
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| values.iter().any(|value| *value > 0.));
+    let caption = node
+        .descendants()
+        .find(|n| n.has_tag_name((WP, "docPr")))
+        .and_then(|n| n.attribute("descr"))
+        .unwrap_or_default();
     Ok(Some(format!(
-        r#"<img width="{width}" src="data:image/{kind};base64,{}"/>"#,
+        r#"<img width="{width}"{}{} src="data:image/{kind};base64,{}"/>"#,
+        if caption.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#" data-caption="{}""#,
+                html_escape::encode_double_quoted_attribute(caption)
+            )
+        },
+        crop.map(|values| format!(
+            r#" data-crop="{:.0},{:.0},{:.0},{:.0}""#,
+            values[0], values[1], values[2], values[3]
+        ))
+        .unwrap_or_default(),
         B64.encode(bytes)
     )))
 }
@@ -562,7 +1116,34 @@ fn import_table(node: roxmltree::Node<'_, '_>, out: &mut String) -> Result<()> {
     for row in node.children().filter(|n| n.has_tag_name((WORD, "tr"))) {
         out.push_str("<tr>");
         for cell in row.children().filter(|n| n.has_tag_name((WORD, "tc"))) {
-            out.push_str("<td>");
+            let tc_pr = cell.children().find(|n| n.has_tag_name((WORD, "tcPr")));
+            let vmerge = tc_pr.and_then(|pr| {
+                pr.children()
+                    .find(|n| n.has_tag_name((WORD, "vMerge")))
+                    .map(|n| n.attribute((WORD, "val")).unwrap_or("").to_owned())
+            });
+            if vmerge.as_deref() == Some("") {
+                continue;
+            }
+            let grid_span = tc_pr
+                .and_then(|pr| pr.children().find(|n| n.has_tag_name((WORD, "gridSpan"))))
+                .and_then(|n| n.attribute((WORD, "val")))
+                .unwrap_or("1");
+            // El rowspan real se reconstruye contando continuaciones en la
+            // misma columna; aquí se conserva al menos el colspan y se marca
+            // el inicio de combinación vertical.
+            if grid_span != "1" || vmerge.is_some() {
+                out.push_str(&format!(
+                    r#"<td colspan="{grid_span}"{}>"#,
+                    if vmerge.is_some() {
+                        r#" rowspan="2""#
+                    } else {
+                        ""
+                    }
+                ));
+            } else {
+                out.push_str("<td>");
+            }
             for (idx, p) in cell
                 .descendants()
                 .filter(|n| n.has_tag_name((WORD, "p")))
@@ -582,6 +1163,104 @@ fn import_table(node: roxmltree::Node<'_, '_>, out: &mut String) -> Result<()> {
     }
     out.push_str("</table>");
     Ok(())
+}
+
+fn read_part(zip: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<String> {
+    let file = zip.by_name(name).ok()?;
+    if file.size() > MAX as u64 {
+        return None;
+    }
+    let mut xml = String::new();
+    file.take((MAX + 1) as u64).read_to_string(&mut xml).ok()?;
+    (xml.len() <= MAX).then_some(xml)
+}
+
+fn relationships(
+    zip: &mut ZipArchive<Cursor<Vec<u8>>>,
+) -> std::collections::HashMap<String, (String, String, bool)> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(xml) = read_part(zip, "word/_rels/document.xml.rels") {
+        if let Ok(doc) = roxmltree::Document::parse(&xml) {
+            for item in doc.root_element().children().filter(|n| n.is_element()) {
+                if let (Some(id), Some(target)) =
+                    (item.attribute("Id"), item.attribute("Target"))
+                {
+                    out.insert(
+                        id.to_owned(),
+                        (
+                            target.to_owned(),
+                            item.attribute("Type").unwrap_or_default().to_owned(),
+                            item.attribute("TargetMode") == Some("External"),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn part_text(zip: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str) -> String {
+    let Some(xml) = read_part(zip, name) else {
+        return String::new();
+    };
+    let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for node in doc.descendants() {
+        if node.has_tag_name((WORD, "instrText")) {
+            let field = node.text().unwrap_or_default().trim();
+            if field == "PAGE" {
+                out.push_str("{page}");
+            } else if field == "NUMPAGES" {
+                out.push_str("{pages}");
+            }
+        } else if node.has_tag_name((WORD, "t")) {
+            out.push_str(node.text().unwrap_or_default());
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn notes_part(
+    zip: &mut ZipArchive<Cursor<Vec<u8>>>,
+    name: &str,
+    item_tag: &str,
+) -> std::collections::HashMap<String, (String, String)> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(xml) = read_part(zip, name) {
+        if let Ok(doc) = roxmltree::Document::parse(&xml) {
+            for item in doc
+                .root_element()
+                .children()
+                .filter(|node| node.has_tag_name((WORD, item_tag)))
+            {
+                let Some(id) = item.attribute((WORD, "id")) else {
+                    continue;
+                };
+                if item.attribute((WORD, "type")).is_some() {
+                    continue;
+                }
+                let text = item
+                    .descendants()
+                    .filter(|node| node.has_tag_name((WORD, "t")))
+                    .filter_map(|node| node.text())
+                    .collect::<Vec<_>>()
+                    .join("");
+                out.insert(
+                    id.to_owned(),
+                    (
+                        item.attribute((WORD, "author"))
+                            .unwrap_or("Brisa")
+                            .to_owned(),
+                        text,
+                    ),
+                );
+            }
+        }
+    }
+    out
 }
 
 fn unpack(data: &str) -> Result<String> {
@@ -611,6 +1290,11 @@ fn unpack(data: &str) -> Result<String> {
     );
     let mut out = String::new();
     let links = image_links(&mut zip)?;
+    let rels = relationships(&mut zip);
+    let footnotes = notes_part(&mut zip, "word/footnotes.xml", "footnote");
+    let comments = notes_part(&mut zip, "word/comments.xml", "comment");
+    let header = part_text(&mut zip, "word/header1.xml");
+    let footer = part_text(&mut zip, "word/footer1.xml");
     let mut budget = MAX;
     let body = doc
         .root_element()
@@ -703,7 +1387,20 @@ fn unpack(data: &str) -> Result<String> {
                             images.push(img);
                         }
                     }
-                    "t" => s.push_str(&escape(node.text().unwrap_or(""))),
+                    "t" | "delText" => s.push_str(&escape(node.text().unwrap_or(""))),
+                    "footnoteReference" => {
+                        if let Some(id) = node.attribute((WORD, "id")) {
+                            if let Some((_, note)) = footnotes.get(id) {
+                                if s.is_empty() {
+                                    s.push_str(&format!("{}", footnotes.len()));
+                                }
+                                s = format!(
+                                    r#"<sup data-footnote="{}">{s}</sup>"#,
+                                    html_escape::encode_double_quoted_attribute(note)
+                                );
+                            }
+                        }
+                    }
                     "br" | "cr" => s.push_str("<br>"),
                     "tab" => s.push_str("&nbsp;&nbsp;&nbsp;&nbsp;"),
                     _ => (),
@@ -750,8 +1447,63 @@ fn unpack(data: &str) -> Result<String> {
                     s = format!(r#"<span style="{style}">{s}</span>"#)
                 }
             }
+            let ancestors: Vec<_> = run
+                .ancestors()
+                .take_while(|node| *node != para)
+                .collect();
+            if ancestors.iter().any(|node| node.has_tag_name((WORD, "ins"))) {
+                s = format!("<ins>{s}</ins>");
+            }
+            if ancestors.iter().any(|node| node.has_tag_name((WORD, "del"))) {
+                s = format!("<del>{s}</del>");
+            }
+            if let Some(link) = ancestors
+                .iter()
+                .find(|node| node.has_tag_name((WORD, "hyperlink")))
+            {
+                if let Some(anchor) = link.attribute((WORD, "anchor")) {
+                    s = format!(
+                        r##"<a href="#{}">{s}</a>"##,
+                        html_escape::encode_double_quoted_attribute(anchor)
+                    );
+                } else if let Some(id) = link.attribute((REL_NS, "id")) {
+                    if let Some((target, _, external)) = rels.get(id) {
+                        if *external && crate::editor::valid_link(target) {
+                            s = format!(
+                                r#"<a href="{}">{s}</a>"#,
+                                html_escape::encode_double_quoted_attribute(target)
+                            );
+                        }
+                    }
+                }
+            }
             out.push_str(&s);
             ensure!(out.len() <= MAX, "El contenido supera los 10 MiB.");
+        }
+        // Marcador/comentario de todo el párrafo si los hay.
+        if let Some(bookmark) = para
+            .descendants()
+            .find(|node| node.has_tag_name((WORD, "bookmarkStart")))
+            .and_then(|node| node.attribute((WORD, "name")))
+            .filter(|name| !name.starts_with('_'))
+        {
+            let content = out[start..].to_owned();
+            out.truncate(start);
+            out.push_str(&format!(
+                r#"<a id="{}">{content}</a>"#,
+                html_escape::encode_double_quoted_attribute(bookmark)
+            ));
+        }
+        if let Some(comment_id) = para
+            .descendants()
+            .find(|node| node.has_tag_name((WORD, "commentRangeStart")))
+            .and_then(|node| node.attribute((WORD, "id")))
+        {
+            let content = out[start..].to_owned();
+            out.truncate(start);
+            out.push_str(&format!(
+                r#"<span data-comment="c{comment_id}">{content}</span>"#
+            ));
         }
         if out.len() == start && !images.is_empty() {
             out.truncate(base);
@@ -766,7 +1518,84 @@ fn unpack(data: &str) -> Result<String> {
         }
         ensure!(out.len() <= MAX, "El contenido supera los 10 MiB.");
     }
-    Ok(out)
+    // Configuración de página y comentarios viajan como metadatos Brisa.
+    let sect = body
+        .descendants()
+        .filter(|node| node.has_tag_name((WORD, "sectPr")))
+        .last();
+    let mut setup = crate::canvas::PageSetup::default();
+    if let Some(sect) = sect {
+        if let Some(size) = sect.children().find(|node| node.has_tag_name((WORD, "pgSz"))) {
+            let width = size
+                .attribute((WORD, "w"))
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(11906.)
+                * 25.4
+                / 1440.;
+            let height = size
+                .attribute((WORD, "h"))
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(16838.)
+                * 25.4
+                / 1440.;
+            setup.landscape = width > height;
+            let (short, long) = (width.min(height), width.max(height));
+            setup.size = if (short - 148.).abs() < 8. {
+                "A5".into()
+            } else if (long - 356.).abs() < 12. {
+                "Oficio".into()
+            } else if (short - 216.).abs() < 8. {
+                "Carta".into()
+            } else {
+                "A4".into()
+            };
+        }
+        if let Some(margin) = sect
+            .children()
+            .find(|node| node.has_tag_name((WORD, "pgMar")))
+            .and_then(|node| node.attribute((WORD, "left")))
+            .and_then(|value| value.parse::<f32>().ok())
+        {
+            setup.margin_mm = (margin * 25.4 / 1440.).clamp(5., 60.);
+        }
+        if let Some(numbering) = sect
+            .children()
+            .find(|node| node.has_tag_name((WORD, "pgNumType")))
+        {
+            setup.number_start = numbering
+                .attribute((WORD, "start"))
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(1);
+            setup.number_format = match numbering.attribute((WORD, "fmt")) {
+                Some("lowerRoman") => "roman".into(),
+                Some("lowerLetter") => "alpha".into(),
+                _ => "arabic".into(),
+            };
+        }
+    }
+    if !header.is_empty() {
+        setup.header = header;
+    }
+    if !footer.is_empty() {
+        setup.footer = footer;
+    }
+    let comment_items: Vec<serde_json::Value> = comments
+        .iter()
+        .map(|(id, (author, text))| {
+            serde_json::json!({
+                "id":format!("c{id}"),"author":author,"text":text,
+                "quote":"","resolved":false,"replies":[]
+            })
+        })
+        .collect();
+    let meta = serde_json::json!({
+        "setup":setup.to_json_public(),"track":false,
+        "comments":comment_items,"references":[]
+    });
+    Ok(format!(
+        "<!--brisa-document-1--><!--brisa-meta:{}--><!--brisa-block-->{out}",
+        B64.encode(meta.to_string())
+    ))
 }
 
 pub fn convert(body: &Value) -> Result<Value> {

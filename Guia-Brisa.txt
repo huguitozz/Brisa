@@ -1,10 +1,10 @@
-BRISA 1.5.1  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.0  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
 En Windows ejecuta Brisa-Instalar-x64.exe. La instalación es para tu usuario. Busca Brisa en Inicio. Puedes quitarla en Configuración > Aplicaciones > Aplicaciones instaladas. El instalador no lleva firma digital.
 
-La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se guarda en %LOCALAPPDATA%\Brisa\datos\brisa.sqlite y se conserva al desinstalar. Guarda una copia desde «Configuración > Crear copia de seguridad» antes de cambiar de versión. Las copias y la base contienen el correo y los documentos sin cifrar. Los buzones locales comparten el acceso.
+La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se guarda en %LOCALAPPDATA%\Brisa\datos\brisa.sqlite y se conserva al desinstalar. Guarda una copia cifrada con contraseña desde Configuración antes de cambiar de versión. La base y la copia sin cifrar contienen el correo y los documentos sin cifrar; las credenciales recordadas viven en el llavero del sistema, no en la base. Los buzones locales comparten el acceso.
 
 Si usabas la edición portátil, pulsa «Configuración > Crear copia de seguridad» en la antigua y ciérrala. Instala Brisa sin abrirla al terminar. Pulsa Win+R, escribe %LOCALAPPDATA% y entra en Brisa\datos. Crea estas dos carpetas si faltan. Copia allí la copia de seguridad con el nombre brisa.sqlite. No sobrescribas datos existentes. Si ya abriste la nueva edición, ciérrala y mueve su carpeta datos a otro sitio antes de restaurar. Conserva el original.
 
@@ -14,7 +14,7 @@ Primera cuenta
 --------------
 Escribe tu correo y pulsa Continuar. Comprueba el proveedor y el servidor antes de introducir credenciales. Para dominios propios elige el servicio en el desplegable. La detección es local por dominio. No consulta registros DNS para identificar proveedores.
 
-Brisa verifica la bandeja de entrada y SMTP sin enviar mensajes de prueba. Las credenciales solo se mantienen en memoria durante la sesión. Al volver a abrir Brisa, pulsa Conectar cuenta para reanudar la conexión. «Usar sin conexión» permite guardar la dirección sin autenticarla. «Buzón local» permite intercambiar mensajes entre perfiles @local. Documentos también funciona sin conexión.
+Brisa verifica IMAP y SMTP sin enviar mensajes de prueba. Si marcas recordar sesión, la contraseña o los tokens se guardan solo en el llavero del sistema (Windows Credential Manager o Secret Service en Linux); si no, duran la sesión y al volver a abrir Brisa pulsa Conectar cuenta. OAuth 2.0 con PKCE está disponible para Gmail, Microsoft y Yahoo/AOL con tu propio Client ID público de aplicación de escritorio; Brisa no incluye Client IDs ajenos ni secretos. «Usar sin conexión» permite guardar la dirección sin autenticarla. «Buzón local» permite intercambiar mensajes entre perfiles @local. Documentos también funciona sin conexión.
 
 Gmail
 -----
@@ -41,11 +41,11 @@ Otros dominios
 --------------
 Selecciona Configuración manual y escribe los nombres de servidor que indique tu proveedor, sin prefijos ni rutas. IMAP usa TLS en 993. SMTP admite TLS en 465 o STARTTLS en 587. El usuario es la dirección completa. Se requiere que el servicio admita la autenticación por contraseña para aplicaciones externas.
 
-Outlook, Hotmail, Live y Microsoft 365 no están disponibles en esta versión porque requieren OAuth y no se incluye un Client ID de Microsoft Entra.
+Outlook, Hotmail, Live y Microsoft 365 usan OAuth: registra tu propia aplicación de escritorio en Microsoft Entra (cuentas personales y de cualquier organización, retorno http://localhost, cliente público con Authorization Code + PKCE, permisos IMAP.AccessAsUser.All, SMTP.Send y offline_access) y pega su Client ID público en Brisa.
 
 Sincronización
 --------------
-Brisa consulta la bandeja de entrada automáticamente al conectar y cada dos minutos mientras esté abierta. «Actualizar» fuerza una revisión. El estado aparece bajo la cuenta. Al conectar una cuenta nueva se importan los últimos 100 correos de INBOX, o todos si hay menos. A partir de ahí solo se descargan los nuevos, incluso si llegan más de 100. Las cuentas de versiones anteriores conservan el último identificador procesado. Se omiten mensajes de más de 12 MiB. Se respeta el estado inicial de lectura. El borrado, etiquetado y los cambios de lectura posteriores son locales. No sincroniza carpetas externas ni sube estos cambios al servidor.
+Brisa descubre las carpetas del servidor y sincroniza en ambos sentidos al conectar y cada dos minutos mientras esté abierta. «Actualizar» fuerza una revisión. La primera pasada importa hasta 500 mensajes recientes por carpeta y las siguientes hasta 1000 nuevos por carpeta; se omiten mensajes de más de 12 MiB. Leído, destacado, respondido, etiquetas, movimientos entre carpetas, borradores, enviados y borrados se suben por IMAP; sin conexión quedan en una cola local con reintentos. Puedes crear, renombrar y borrar carpetas personalizadas desde Ajustes de correo. La bandeja unificada reúne todas las cuentas.
 
 Leer el correo con formato
 --------------------------
@@ -57,15 +57,23 @@ Buscar en el correo
 -------------------
 Escribe en el buscador de la cabecera y ajusta la barra de filtros de la lista: buscar en esta vista o en todas las carpetas (la papelera solo se busca desde ella), limitar el texto a remitente, asunto, cuerpo o adjuntos, filtrar por fecha, destacados o mensajes con adjuntos, y ordenar por fecha, remitente o asunto. La búsqueda no distingue acentos y admite frases entre comillas y operadores: de:, para:, asunto:, etiqueta:, con:adjunto, sin:leer, es:destacado, despues:AAAA-MM-DD y antes:AAAA-MM-DD. «Limpiar filtros» quita los filtros y conserva el texto buscado. La selección de mensajes se mantiene aunque cambies los filtros.
 
+Correo avanzado
+---------------
+Redacta con Para/CC/CCO, responder, responder a todos y reenviar, firma, nombre visible, Reply-To, contactos con autocompletado, plantillas, formato sencillo, vista previa y autoguardado de borradores. Organiza con hilos agrupados, etiquetas, búsquedas guardadas y reglas (remitente, destinatario, asunto, cuerpo, etiqueta o adjuntos; acciones como etiquetar, destacar, archivar, papelera, spam, mover, posponer o silenciar). Posponer devuelve el correo a Recibidos sin leer; el recordatorio avisa si nadie responde en el hilo; enviar más tarde y deshacer envío usan la carpeta Programados.
+
+Ajustes de correo controla notificaciones, icono en la bandeja con contador, cerrar a la bandeja, hilos, bandeja unificada por defecto, segundos para deshacer envío, firma, reglas, plantillas, contactos, remitentes de confianza, carpetas del servidor y búsquedas guardadas. Atajos: C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R responder, A responder a todos, F reenviar, Supr papelera, Ctrl+K buscar. En Linux la bandeja y el llavero pueden requerir GTK/libappindicator y Secret Service (GNOME Keyring o KWallet).
+
+Seguridad: Brisa avisa de fallos SPF/DKIM/DMARC, Reply-To en otro dominio, remitentes que imitan marcas, urgencia con enlaces o adjuntos, punycode y adjuntos peligrosos o con doble extensión. La vista previa segura muestra imágenes, texto, contenido ZIP y EML sin ejecutar el adjunto, con su SHA-256. Solo los remitentes de confianza que marques cargan imágenes externas automáticamente. Puedes exportar un mensaje como .eml. No hay PGP.
+
 Configuración
 -------------
-Pulsa «Configuración» en la cabecera. Desde ese apartado puedes cambiar entre modo claro y oscuro, consultar la cuenta activa y añadir o conectar otro correo, ver la ruta de la base local, crear una copia de seguridad y consultar cómo funciona el editor. La configuración de apariencia se conserva entre sesiones.
+Pulsa «Configuración» en la cabecera. Desde ahí cambias modo claro/oscuro, idioma de interfaz (español/català/English en cabecera y configuración; el resto sigue en español), escala 80–160 %, contraste alto, cuenta, ruta de la base, copia sin cifrar o cifrada con contraseña, restauración de copia cifrada al reiniciar, registro local, mantenimiento de la base y comprobación de actualizaciones en GitHub (descarga manual, sin instalación automática). Atajos globales: Ctrl+1 correo, Ctrl+2 documentos, Ctrl+F buscar, Ctrl+, configuración, Ctrl+S guardar y F1 ayuda. Si Brisa se cerró de forma inesperada, avisa al arrancar.
 
 Documentos
 ----------
 Pulsa en la fila de un documento para abrirlo. Selecciona texto para cambiar el estilo o sitúa el cursor para escribir con el formato elegido. Usa Insertar para añadir bloques de texto, tablas, imágenes PNG/JPEG, listas de tareas y saltos de página. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas. Para quitar la última fila o columna de una tabla, vacíala primero. Los márgenes ajustan la vista.
 
-El documento se muestra en páginas A4 separadas, numeradas al pie, y el texto fluye de una hoja a la siguiente como al exportar. «Salto de página» empieza una hoja nueva y se respeta en PDF y DOCX. El zoom cambia el tamaño de la hoja en pantalla y el contador muestra palabras, caracteres, páginas y tiempo estimado de lectura. Las plantillas Apuntes, Proyecto y Reunión incluyen secciones, tablas y tareas listas para rellenar.
+El documento se muestra en páginas separadas del tamaño elegido, con encabezado/pie y numeración, y el texto fluye de una hoja a la siguiente. «Salto de página» y las secciones se respetan en PDF y DOCX. El zoom cambia el tamaño de la hoja en pantalla y el contador muestra palabras, caracteres, páginas y tiempo estimado de lectura. Las plantillas Apuntes, Proyecto y Reunión incluyen secciones, tablas y tareas listas para rellenar.
 
 El corrector ortográfico funciona sin conexión y subraya en rojo las palabras no reconocidas. Pulsa «Corrector» para abrir su panel: allí pones el idioma del documento (español, English, català, euskara, français o Deutsch), lo apagas si no lo quieres, corriges con las sugerencias —se aplican a todas las apariciones de la palabra— o ignoras palabras concretas en ese documento. El idioma y las palabras ignoradas se guardan con el documento.
 
@@ -73,6 +81,16 @@ También puedes arrastrar archivos PNG o JPEG desde el explorador y soltarlos so
 
 Los controles de una imagen (como el selector de ancho en píxeles), de una tabla y de una tarea solo aparecen cuando ese elemento está seleccionado. Haz clic en la imagen, en una celda o en una tarea para mostrarlos. El botón «Deshacer» retrocede al último cambio del documento y «Rehacer» lo recupera.
 
-El selector de tipo de letra incluye 72 familias: Liberation Sans, Serif y Mono, más 69 familias incluidas de Google Fonts. Entre las clásicas compatibles con Word están Carlito (Calibri), Caladea (Cambria), Gelasio (Georgia), Tinos (Times New Roman), Arimo (Arial), Cousine y Comic Neue (Comic Sans). También incluye favoritas de Google Docs como Roboto, Open Sans, Montserrat, Lora, Merriweather, Playfair Display, EB Garamond, Oswald, Raleway, Nunito, Inter, Rubik, Bitter, Quicksand, Caveat, Dancing Script, Ubuntu y muchas más, además de las familias anteriores como Lato, Poppins, Crimson Text, PT Sans, Fira Sans, IBM Plex, Spectral, Cardo, Amiri o Bebas Neue. Las fuentes van integradas en la aplicación. El PDF sigue usando fuentes estándar y aproxima las nuevas familias.
+El selector de tipo de letra incluye 72 familias: Liberation Sans, Serif y Mono, más 69 familias incluidas de Google Fonts. Entre las clásicas compatibles con Word están Carlito (Calibri), Caladea (Cambria), Gelasio (Georgia), Tinos (Times New Roman), Arimo (Arial), Cousine y Comic Neue (Comic Sans). También incluye favoritas de Google Docs como Roboto, Open Sans, Montserrat, Lora, Merriweather, Playfair Display, EB Garamond, Oswald, Raleway, Nunito, Inter, Rubik, Bitter, Quicksand, Caveat, Dancing Script, Ubuntu y muchas más, además de las familias anteriores como Lato, Poppins, Crimson Text, PT Sans, Fira Sans, IBM Plex, Spectral, Cardo, Amiri o Bebas Neue. Las fuentes van integradas en la aplicación y el PDF incrusta las que usa el documento.
 
-El autoguardado es local y está siempre activo: no hay botón Guardar ni atajo de guardado manual. Los cambios se guardan solos mientras escribes o mueves imágenes, y también al volver o cerrar. Usa Historial para volver a una versión anterior. Los documentos admiten hasta 16 MB con las imágenes incluidas, con un máximo de 24 imágenes. Conserva los originales al importar documentos de otras aplicaciones. DOCX admite hasta 10 MiB y tablas sencillas; conserva el nombre de las nuevas tipografías. Los diseños complejos pueden variar. El PDF usa fuentes estándar y sustituye los caracteres que no puede representar. HTML conserva las imágenes incrustadas. TXT solo incluye texto.
+El autoguardado es local y está siempre activo; Ctrl+S fuerza guardar ahora. Los cambios se guardan solos mientras escribes o mueves imágenes, y también al volver o cerrar. Usa Historial para volver a una versión anterior. Los documentos admiten hasta 16 MB con las imágenes incluidas, con un máximo de 24 imágenes. Conserva los originales al importar documentos de otras aplicaciones. DOCX admite hasta 10 MiB y conserva el nombre de las tipografías. Los diseños complejos pueden variar. El PDF incrusta las fuentes TrueType usadas. HTML conserva las imágenes incrustadas. TXT solo incluye texto.
+
+Documentos avanzados
+--------------------
+Buscar/reemplazar admite mayúsculas, palabra completa y regex en bloques de texto, y sustitución literal en tareas y tablas. El esquema salta por encabezados; puedes insertar índice automático enlazado, enlaces, marcadores, notas al pie, referencias y bibliografía. Comentarios con respuestas y resolución, control de cambios al teclear con aceptar/rechazar todo, y comparación de versiones por líneas desde el historial (50 revisiones).
+
+Página y secciones: tamaño A4/A5/Carta/Oficio, orientación, márgenes en mm, encabezado/pie con {page}, {pages}, {title} y {date}, numeración arábiga/romana/alfabética y secciones con su propia configuración. La paginación en pantalla es aproximada respecto al PDF. Tablas con celdas combinadas e imágenes con pie de foto y recorte porcentual.
+
+Biblioteca: carpetas, etiquetas, búsqueda en todo el texto, ordenación, propiedades, duplicar, plantillas personalizadas, selección y exportación múltiple, y borrado permanente confirmado desde la papelera. Corrector con diccionario personal global y gramática básica.
+
+Formatos: exporta e importa DOCX, ODT y Markdown además de PDF, HTML y TXT. El PDF incrusta las fuentes TrueType usadas con texto buscable y enlaces externos; puede crecer al llevar la fuente completa. DOCX conserva página/secciones, encabezado/pie, enlaces, notas, comentarios, cambios y tablas combinadas con aproximaciones al importar. ODT y Markdown conservan estructura y contenido, no toda la configuración ni comentarios/referencias. Conserva siempre los originales importados.

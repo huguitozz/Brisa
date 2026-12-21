@@ -491,18 +491,21 @@ struct View {
     tx: mpsc::Sender<(usize, egui::ColorImage)>,
 }
 impl View {
-    fn new(html: &str, ctx: &egui::Context) -> Self {
+    fn new(html: &str, ctx: &egui::Context, auto_images: bool) -> Self {
         let (parts, pics) = parse(html);
         let (tx, rx) = mpsc::channel();
         let v = Self {
             parts,
             pics,
             ask: None,
-            requested: false,
+            requested: auto_images,
             tx,
             rx,
         };
         v.load(ctx, false);
+        if auto_images {
+            v.load(ctx, true);
+        }
         v
     }
     fn load(&self, ctx: &egui::Context, online: bool) {
@@ -706,10 +709,15 @@ fn render(ui: &mut Ui, parts: &[Part], pics: &[Pic], ask: &mut Option<Arc<str>>)
 }
 thread_local! {static CACHE:RefCell<Option<(String,View)>>=const{RefCell::new(None)};}
 pub fn show(ui: &mut Ui, html: &str) {
+    show_with_images(ui, html, false)
+}
+
+pub fn show_with_images(ui: &mut Ui, html: &str, auto_images: bool) {
     CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.as_ref().is_none_or(|(key, _)| key != html) {
-            *cache = Some((html.to_owned(), View::new(html, ui.ctx())))
+        let key = format!("{}:{html}", u8::from(auto_images));
+        if cache.as_ref().is_none_or(|(cached, _)| cached != &key) {
+            *cache = Some((key, View::new(html, ui.ctx(), auto_images)))
         }
         cache.as_mut().unwrap().1.draw(ui)
     })

@@ -7,7 +7,9 @@ use eframe::egui::{self, Color32, RichText, Ui, pos2, vec2};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeSet, HashSet},
     fs,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -128,8 +130,49 @@ const TEMPLATES: [(&str, &str, &str); 4] = [
 #[derive(Default)]
 pub struct Library {
     list: Option<Vec<Value>>,
+    templates: Option<Vec<Value>>,
     filter: usize,
+    folder_filter: String,
+    tag_filter: String,
+    sort: usize,
+    selected: HashSet<i64>,
+    search_cache: Option<(String, Vec<Value>)>,
+    properties: Option<Properties>,
+    confirm_delete: Option<i64>,
     open: Option<Open>,
+}
+
+struct Properties {
+    id: i64,
+    rev: i64,
+    title: String,
+    folder: String,
+    tags: String,
+    author: String,
+    description: String,
+    created: String,
+    updated: String,
+    words: i64,
+    starred: bool,
+    trash: bool,
+}
+impl Properties {
+    fn from_value(v: &Value) -> Self {
+        Self {
+            id: v["id"].as_i64().unwrap_or_default(),
+            rev: v["rev"].as_i64().unwrap_or_default(),
+            title: field(v, "title").into(),
+            folder: field(v, "folder").into(),
+            tags: field(v, "tags").into(),
+            author: field(v, "author").into(),
+            description: field(v, "description").into(),
+            created: field(v, "created").into(),
+            updated: field(v, "updated").into(),
+            words: v["words"].as_i64().unwrap_or_default(),
+            starred: v["starred"] == true,
+            trash: v["trash"] == true,
+        }
+    }
 }
 fn complex_html(s: &str) -> bool {
     !s.starts_with(crate::canvas::MARKER)
@@ -146,6 +189,8 @@ struct Open {
     dirty: bool,
     due: Option<Instant>,
     history: Option<Vec<Value>>,
+    compare: Option<usize>,
+    template_form: Option<(String, String)>,
 }
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
@@ -196,18 +241,55 @@ fn file_title(name: &str) -> String {
         safe.into()
     }
 }
+fn export_bytes(db: &Connection, title: &str, editor: &Editor, ext: &str) -> Result<Vec<u8>> {
+    Ok(match ext {
+        "pdf" => crate::pdf::rich(&editor.safe_html())?,
+        "docx" => {
+            let out = api(db, "/api/docx", Some(json!({"html":editor.html()})))?;
+            B64.decode(out["data"].as_str().context("Conversión DOCX fallida")?)?
+        }
+        "odt" => crate::convert::odt_export(&editor.safe_html(), title)?,
+        "md" => crate::convert::markdown_export(&editor.safe_html(), title).into_bytes(),
+        "html" => format!(r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{}</title><style>table{{border-collapse:collapse;width:100%}}td{{border:1px solid #bac7de;padding:8px}}tr:first-child{{background:#edf3ff}}img{{max-width:100%;height:auto}}body{{margin:5% auto;padding:1rem;max-width:740px;font:16px/1.5 Arial;color:#19253d;overflow-wrap:anywhere}}</style><body>{}</body></html>"#, html_escape::encode_text(title), editor.safe_html()).into_bytes(),
+        _ => editor.text().as_bytes().to_vec(),
+    })
+}
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("Carpeta no válida")?)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 impl Open {
     fn new(doc: Value) -> Result<Self> {
+        let mut editor = Editor::new(field(&doc, "html"));
+        editor.set_document_title(field(&doc, "title"));
         Ok(Self {
             id: doc["id"].as_i64().context("Documento incorrecto")?,
             rev: doc["rev"].as_i64().context("Falta la versión")?,
             title: field(&doc, "title").into(),
-            editor: Editor::new(field(&doc, "html")),
+            editor,
             protect: complex_html(field(&doc, "html")),
             dirty: false,
             due: None,
             history: None,
+            compare: None,
+            template_form: None,
         })
+    }
+    fn load_personal(&mut self, db: &Connection) {
+        if let Ok(words) = get_array(db, "/api/personal-dict") {
+            self.editor.set_personal_dictionary(
+                words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>(),
+            );
+        }
     }
     fn save(&mut self, db: &Connection) -> Result<()> {
         if self.dirty {
@@ -263,18 +345,8 @@ impl Open {
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
             "El destino debe tener la extensión .{ext}."
         );
-        let bytes=match ext {
-            "pdf"=>crate::pdf::rich(&self.editor.safe_html())?,
-            "docx"=>{let out=api(db,"/api/docx",Some(json!({"html":self.editor.html()})))?;
-                B64.decode(out["data"].as_str().context("Conversión DOCX fallida")?)?},
-            "html"=>format!(r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{}</title><style>table{{border-collapse:collapse;width:100%}}td{{border:1px solid #bac7de;padding:8px}}tr:first-child{{background:#edf3ff}}img{{max-width:100%;height:auto}}body{{margin:5% auto;padding:1rem;max-width:740px;font:16px/1.5 Arial;color:#19253d;overflow-wrap:anywhere}}</style><body>{}</body></html>"#,html_escape::encode_text(&self.title),self.editor.safe_html()).into_bytes(),
-            _=>self.editor.text().as_bytes().to_vec()
-        };
-        use std::io::Write;
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("Carpeta no válida")?)?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&path)?;
+        let bytes = export_bytes(db, &self.title, &self.editor, ext)?;
+        write_atomic(&path, &bytes)?;
         *notice = format!("Exportado a {}", path.display());
         Ok(())
     }
@@ -282,6 +354,7 @@ impl Open {
         let mut back = false;
         let mut versions = false;
         let mut export = None;
+        let mut save_template = false;
         let mut changed = false;
         panel().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -306,10 +379,15 @@ impl Open {
                     .color(look::muted()),
                 );
                 versions = ui.button("Historial").clicked();
+                if ui.button("Guardar como plantilla").clicked() {
+                    save_template = true;
+                }
                 ui.menu_button("Exportar", |ui| {
                     for (ext, label) in [
                         ("docx", "Word (.docx)"),
+                        ("odt", "LibreOffice (.odt)"),
                         ("pdf", "PDF (.pdf)"),
+                        ("md", "Markdown (.md)"),
                         ("html", "Página web (.html)"),
                         ("txt", "Texto plano (.txt)"),
                     ] {
@@ -325,7 +403,41 @@ impl Open {
         if self.protect {
             ui.label("Este documento contiene elementos que el editor simplifica. Al modificarlo se guardará una copia editable y se conservará el original.");
         }
+        self.editor.set_document_title(&self.title.clone());
         changed |= self.editor.show(ui);
+        if let Some(word) = self.editor.pending_personal_word.take() {
+            let _ = api(db, "/api/personal-dict", Some(json!({"word":word})));
+        }
+        if save_template {
+            self.template_form = Some((self.title.clone(), String::new()));
+        }
+        if let Some((name, description)) = &mut self.template_form {
+            let mut active = true;
+            let mut confirmed = false;
+            egui::Window::new("Guardar como plantilla")
+                .open(&mut active)
+                .collapsible(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Nombre");
+                    ui.add(egui::TextEdit::singleline(name).desired_width(320.));
+                    ui.label("Descripción");
+                    ui.add(egui::TextEdit::singleline(description).desired_width(320.));
+                    if ui.add(primary("Guardar plantilla")).clicked() {
+                        confirmed = true;
+                    }
+                });
+            if confirmed {
+                let (name, description) = self.template_form.take().unwrap();
+                api(
+                    db,
+                    "/api/doc-templates",
+                    Some(json!({"name":name,"description":description,"html":self.editor.html()})),
+                )?;
+                *notice = "Plantilla guardada".into();
+            } else if !active {
+                self.template_form = None;
+            }
+        }
         if changed {
             self.dirty = true;
             self.due = Some(Instant::now() + Duration::from_millis(650));
@@ -353,6 +465,7 @@ impl Open {
         if let Some(history) = &self.history {
             let mut active = true;
             let mut restored = None;
+            let mut compare = None;
             egui::Window::new("Historial de versiones")
                 .open(&mut active)
                 .default_width(430.)
@@ -380,17 +493,70 @@ impl Open {
                                     if ui.button("Restaurar").clicked() {
                                         restored = Some(i);
                                     }
+                                    if ui.button("Comparar").clicked() {
+                                        compare = Some(i);
+                                    }
                                     ui.add(egui::Label::new(field(v, "title")).truncate());
                                 });
                             }
                         });
                 });
+            if let Some(i) = compare {
+                self.compare = Some(i);
+            }
+            if let Some(i) = self.compare {
+                if let Some(version) = self.history.as_ref().and_then(|h| h.get(i)) {
+                    let old_text = Editor::new(field(version, "html")).text();
+                    let new_text = self.editor.text();
+                    let old_lines: Vec<&str> = old_text.lines().collect();
+                    let new_lines: Vec<&str> = new_text.lines().collect();
+                    let mut open = true;
+                    egui::Window::new("Comparación de versiones")
+                        .open(&mut open)
+                        .default_width(640.)
+                        .resizable(true)
+                        .show(ui.ctx(), |ui| {
+                            ui.label("Verde: añadido desde esa versión · Rojo: eliminado");
+                            egui::ScrollArea::vertical().max_height(460.).show(ui, |ui| {
+                                for line in &new_lines {
+                                    if !old_lines.contains(line) {
+                                        ui.colored_label(
+                                            Color32::from_rgb(20, 130, 70),
+                                            format!("+ {line}"),
+                                        );
+                                    }
+                                }
+                                for line in &old_lines {
+                                    if !new_lines.contains(line) {
+                                        ui.colored_label(
+                                            Color32::from_rgb(195, 64, 48),
+                                            format!("− {line}"),
+                                        );
+                                    }
+                                }
+                                if old_lines == new_lines {
+                                    ui.label("Sin diferencias de texto.");
+                                }
+                            });
+                        });
+                    if !open {
+                        self.compare = None;
+                    }
+                } else {
+                    self.compare = None;
+                }
+            }
             if let Some(i) = restored {
                 self.save(db)?;
-                let v = &self.history.as_ref().unwrap()[i];
-                self.title = field(v, "title").into();
-                self.editor = Editor::new(field(v, "html"));
-                self.protect = complex_html(field(v, "html"));
+                let (title, html) = {
+                    let v = &self.history.as_ref().unwrap()[i];
+                    (field(v, "title").to_owned(), field(v, "html").to_owned())
+                };
+                self.title = title;
+                self.editor = Editor::new(&html);
+                self.editor.set_document_title(&self.title.clone());
+                self.load_personal(db);
+                self.protect = complex_html(&html);
                 self.dirty = true;
                 self.history = None;
                 self.save(db)?;
@@ -405,10 +571,16 @@ impl Open {
 
 enum Action {
     New(usize),
+    NewCustom(i64),
+    DeleteTemplate(i64),
     Import,
     Read(i64),
     Duplicate(i64),
     Patch(Value),
+    Properties(i64),
+    Toggle(i64),
+    ExportSelected(&'static str),
+    PermanentDelete(i64),
     Refresh,
 }
 impl Library {
@@ -420,15 +592,48 @@ impl Library {
         Ok(())
     }
     fn create(&mut self, db: &Connection, name: &str, html: &str) -> Result<()> {
-        let doc = api(db, "/api/docs", Some(json!({"title":name,"html":html})))?;
-        self.open = Some(Open::new(doc)?);
+        let doc = api(
+            db,
+            "/api/docs",
+            Some(json!({"title":name,"html":html,"folder":self.folder_filter,"tags":self.tag_filter})),
+        )?;
+        let mut open = Open::new(doc)?;
+        open.load_personal(db);
+        self.open = Some(open);
         self.list = None;
+        Ok(())
+    }
+    fn export_selected(&mut self, db: &Connection, ext: &str, notice: &mut String) -> Result<()> {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Carpeta para exportar")
+            .pick_folder()
+        else {
+            return Ok(());
+        };
+        let mut used: HashSet<PathBuf> = HashSet::new();
+        let mut count = 0usize;
+        for id in self.selected.iter().copied().collect::<Vec<_>>() {
+            let doc = api(db, &format!("/api/docs/{id}"), None)?;
+            let title = field(&doc, "title").to_owned();
+            let editor = Editor::new(field(&doc, "html"));
+            let bytes = export_bytes(db, &title, &editor, ext)?;
+            let mut path = folder.join(format!("{}.{}", file_title(&title), ext));
+            let mut suffix = 2;
+            while path.exists() || used.contains(&path) {
+                path = folder.join(format!("{} ({suffix}).{}", file_title(&title), ext));
+                suffix += 1;
+            }
+            write_atomic(&path, &bytes)?;
+            used.insert(path);
+            count += 1;
+        }
+        *notice = format!("Exportados {count} documentos a {}", folder.display());
         Ok(())
     }
     fn import(&mut self, db: &Connection) -> Result<()> {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Importar documento")
-            .add_filter("Documentos", &["txt", "html", "htm", "docx"])
+            .add_filter("Documentos", &["txt", "html", "htm", "docx", "odt", "md", "markdown"])
             .pick_file()
         else {
             return Ok(());
@@ -452,6 +657,10 @@ impl Library {
                 let out = api(db, "/api/docx", Some(json!({"data":data})))?;
                 Editor::new(out["html"].as_str().context("Conversión DOCX fallida")?).html()
             }
+            "odt" => Editor::new(&crate::convert::odt_import(&fs::read(&path)?)?).html(),
+            "md" | "markdown" => {
+                Editor::new(&crate::convert::markdown_import(&fs::read_to_string(&path)?)).html()
+            }
             "html" | "htm" => Editor::new(&fs::read_to_string(&path)?).safe_html(),
             "txt" => fs::read_to_string(&path)?
                 .split('\n')
@@ -462,16 +671,72 @@ impl Library {
                     )
                 })
                 .collect(),
-            _ => anyhow::bail!("Selecciona un documento DOCX, HTML o TXT."),
+            _ => anyhow::bail!("Selecciona un documento DOCX, ODT, Markdown, HTML o TXT."),
         };
         self.create(db, name, &html)
     }
-    fn gallery(&mut self, ui: &mut Ui, db: &Connection, search: &str) -> Result<()> {
+    fn gallery(&mut self, ui: &mut Ui, db: &Connection, search: &str, notice: &mut String) -> Result<()> {
         if self.list.is_none() {
             self.list = Some(get_array(db, "/api/docs")?);
         }
+        if self.templates.is_none() {
+            self.templates = Some(get_array(db, "/api/doc-templates").unwrap_or_default());
+        }
         let mut action = None;
         let query = search.trim().to_lowercase();
+        if !query.is_empty()
+            && self
+                .search_cache
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != &query)
+        {
+            let encoded = query.replace('%', "%25").replace(' ', "%20");
+            let results = get_array(db, &format!("/api/docs-search/{encoded}"))
+                .unwrap_or_default();
+            self.search_cache = Some((query.clone(), results));
+        }
+        let folders: Vec<String> = self
+            .list
+            .iter()
+            .flatten()
+            .map(|item| field(item, "folder").to_owned())
+            .filter(|folder| !folder.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let tags: Vec<String> = self
+            .list
+            .iter()
+            .flatten()
+            .flat_map(|item| {
+                field(item, "tags")
+                    .split(',')
+                    .map(|tag| tag.trim().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|tag| !tag.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut items: Vec<Value> = if !query.is_empty() && self.filter != 2 {
+            self.search_cache
+                .as_ref()
+                .map(|(_, results)| results.clone())
+                .unwrap_or_default()
+        } else {
+            self.list.clone().unwrap_or_default()
+        };
+        match self.sort {
+            1 => items.sort_by(|a, b| {
+                field(a, "title")
+                    .to_lowercase()
+                    .cmp(&field(b, "title").to_lowercase())
+            }),
+            2 => items.sort_by_key(|item| -item["words"].as_i64().unwrap_or_default()),
+            3 => items.sort_by(|a, b| field(b, "created").cmp(field(a, "created"))),
+            _ => {}
+        }
+        let custom_templates = self.templates.clone().unwrap_or_default();
         egui::ScrollArea::vertical()
             .id_salt("doc_gallery")
             .show(ui, |ui| {
@@ -486,7 +751,7 @@ impl Library {
                             ui.add_space(12.);
                             if ui
                                 .add(primary("Importar"))
-                                .on_hover_text("DOCX, HTML o TXT")
+                                .on_hover_text("DOCX, ODT, Markdown, HTML o TXT")
                                 .clicked()
                             {
                                 action = Some(Action::Import);
@@ -506,6 +771,32 @@ impl Library {
                                 }
                             });
                         }
+                        if !custom_templates.is_empty() {
+                            ui.add_space(14.);
+                            ui.label(RichText::new("Tus plantillas").strong());
+                            ui.horizontal_wrapped(|ui| {
+                                for template in &custom_templates {
+                                    let Some(id) = template["id"].as_i64() else {
+                                        continue;
+                                    };
+                                    let label = if field(template, "description").is_empty() {
+                                        field(template, "name").to_owned()
+                                    } else {
+                                        format!(
+                                            "{} · {}",
+                                            field(template, "name"),
+                                            field(template, "description")
+                                        )
+                                    };
+                                    if ui.button(label).clicked() {
+                                        action = Some(Action::NewCustom(id));
+                                    }
+                                    if ui.small_button("Borrar").clicked() {
+                                        action = Some(Action::DeleteTemplate(id));
+                                    }
+                                }
+                            });
+                        }
                         ui.add_space(20.);
                         ui.horizontal_wrapped(|ui| {
                             for (i, label) in
@@ -517,20 +808,115 @@ impl Library {
                                 action = Some(Action::Refresh);
                             }
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Carpeta");
+                            egui::ComboBox::from_id_salt("filtro_carpeta")
+                                .selected_text(if self.folder_filter.is_empty() {
+                                    "Todas"
+                                } else {
+                                    &self.folder_filter
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.folder_filter,
+                                        String::new(),
+                                        "Todas",
+                                    );
+                                    for folder in &folders {
+                                        ui.selectable_value(
+                                            &mut self.folder_filter,
+                                            folder.clone(),
+                                            folder,
+                                        );
+                                    }
+                                });
+                            ui.label("Etiqueta");
+                            egui::ComboBox::from_id_salt("filtro_etiqueta")
+                                .selected_text(if self.tag_filter.is_empty() {
+                                    "Todas"
+                                } else {
+                                    &self.tag_filter
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.tag_filter,
+                                        String::new(),
+                                        "Todas",
+                                    );
+                                    for tag in &tags {
+                                        ui.selectable_value(
+                                            &mut self.tag_filter,
+                                            tag.clone(),
+                                            tag,
+                                        );
+                                    }
+                                });
+                            ui.label("Orden");
+                            egui::ComboBox::from_id_salt("filtro_orden")
+                                .selected_text(
+                                    ["Recientes", "Título", "Más palabras", "Creación"]
+                                        [self.sort],
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, label) in
+                                        ["Recientes", "Título", "Más palabras", "Creación"]
+                                            .iter()
+                                            .enumerate()
+                                    {
+                                        ui.selectable_value(&mut self.sort, i, *label);
+                                    }
+                                });
+                        });
+                        if !self.selected.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("{} seleccionados", self.selected.len()));
+                                ui.menu_button("Exportar seleccionados", |ui| {
+                                    for (ext, label) in [
+                                        ("pdf", "PDF"),
+                                        ("docx", "Word"),
+                                        ("odt", "LibreOffice"),
+                                        ("md", "Markdown"),
+                                        ("html", "HTML"),
+                                        ("txt", "Texto"),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            action = Some(Action::ExportSelected(ext));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                if ui.button("Limpiar selección").clicked() {
+                                    self.selected.clear();
+                                }
+                            });
+                        }
                         ui.add_space(8.);
                         panel().inner_margin(0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.;
                             let mut count = 0;
-                            for item in self.list.iter().flatten() {
+                            for item in &items {
                                 let trash = item["trash"] == true;
                                 let star = item["starred"] == true;
                                 if trash != (self.filter == 2) || self.filter == 1 && !star {
                                     continue;
                                 }
+                                if !self.folder_filter.is_empty()
+                                    && field(item, "folder") != self.folder_filter
+                                {
+                                    continue;
+                                }
+                                if !self.tag_filter.is_empty()
+                                    && !field(item, "tags")
+                                        .split(',')
+                                        .any(|tag| tag.trim() == self.tag_filter)
+                                {
+                                    continue;
+                                }
                                 let title = field(item, "title");
                                 let preview = field(item, "preview");
-                                if !query.is_empty()
+                                if self.filter == 2
+                                    && !query.is_empty()
                                     && !title.to_lowercase().contains(&query)
                                     && !preview.to_lowercase().contains(&query)
                                 {
@@ -541,7 +927,7 @@ impl Library {
                                 };
                                 count += 1;
                                 if let Some(selected) =
-                                    ui.push_id(id, |ui| document_row(ui, item, id)).inner
+                                    ui.push_id(id, |ui| document_row(ui, item, id, self.selected.contains(&id))).inner
                                 {
                                     action = Some(selected);
                                 }
@@ -564,6 +950,104 @@ impl Library {
                     });
                 });
             });
+        // Propiedades del documento elegido.
+        if let Some(properties) = &mut self.properties {
+            let mut active = true;
+            let mut save = false;
+            egui::Window::new("Propiedades")
+                .open(&mut active)
+                .collapsible(false)
+                .default_width(460.)
+                .show(ui.ctx(), |ui| {
+                    for (label, value) in [
+                        ("Título", &mut properties.title),
+                        ("Carpeta", &mut properties.folder),
+                        ("Etiquetas (separadas por comas)", &mut properties.tags),
+                        ("Autor", &mut properties.author),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(value).desired_width(420.));
+                    }
+                    ui.label("Descripción");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut properties.description)
+                            .desired_width(420.)
+                            .desired_rows(3),
+                    );
+                    ui.checkbox(&mut properties.starred, "Destacado");
+                    ui.label(
+                        RichText::new(format!(
+                            "Creado: {} · Actualizado: {} · Revisión {} · {} palabras{}",
+                            properties.created,
+                            properties.updated,
+                            properties.rev,
+                            properties.words,
+                            if properties.trash { " · En papelera" } else { "" }
+                        ))
+                        .small()
+                        .color(look::muted()),
+                    );
+                    if ui.add(primary("Guardar propiedades")).clicked() {
+                        save = true;
+                    }
+                });
+            if save {
+                let properties = self.properties.take().unwrap();
+                api(
+                    db,
+                    "/api/docs",
+                    Some(json!({
+                        "id":properties.id,"rev":properties.rev,"title":properties.title,
+                        "folder":properties.folder,"tags":properties.tags,
+                        "author":properties.author,"description":properties.description,
+                        "starred":properties.starred
+                    })),
+                )?;
+                self.list = None;
+                self.search_cache = None;
+                *notice = "Propiedades guardadas".into();
+                ui.ctx().request_repaint();
+            } else if !active {
+                self.properties = None;
+            }
+        }
+        if let Some(id) = self.confirm_delete {
+            let mut active = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new("Borrar para siempre")
+                .open(&mut active)
+                .collapsible(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Este documento y su historial se borrarán para siempre.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Borrar para siempre").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if cancelled {
+                active = false;
+            }
+            if confirmed {
+                api(
+                    db,
+                    "/api/docs",
+                    Some(json!({"id":id,"permanent_delete":true})),
+                )?;
+                self.confirm_delete = None;
+                self.selected.remove(&id);
+                self.list = None;
+                self.search_cache = None;
+                *notice = "Documento borrado para siempre".into();
+                ui.ctx().request_repaint();
+            } else if !active {
+                self.confirm_delete = None;
+            }
+        }
         match action {
             Some(Action::Import) => self.import(db)?,
             Some(Action::New(i)) => {
@@ -582,22 +1066,55 @@ impl Library {
                     &html,
                 )?;
             }
+            Some(Action::NewCustom(id)) => {
+                if let Some(template) = self
+                    .templates
+                    .iter()
+                    .flatten()
+                    .find(|template| template["id"].as_i64() == Some(id))
+                    .cloned()
+                {
+                    let html = Editor::new(field(&template, "html")).html();
+                    self.create(db, field(&template, "name"), &html)?;
+                }
+            }
+            Some(Action::DeleteTemplate(id)) => {
+                api(db, "/api/doc-templates", Some(json!({"id":id,"delete":true})))?;
+                self.templates = None;
+                *notice = "Plantilla borrada".into();
+            }
             Some(Action::Read(id)) => {
-                self.open = Some(Open::new(api(db, &format!("/api/docs/{id}"), None)?)?)
+                let mut open = Open::new(api(db, &format!("/api/docs/{id}"), None)?)?;
+                open.load_personal(db);
+                self.open = Some(open);
             }
             Some(Action::Duplicate(id)) => {
-                let doc = api(db, &format!("/api/docs/{id}"), None)?;
-                self.create(
-                    db,
-                    &format!("Copia de {}", field(&doc, "title")),
-                    field(&doc, "html"),
-                )?;
+                api(db, "/api/docs-duplicate", Some(json!({"id":id})))?;
+                self.list = None;
+                self.search_cache = None;
+                *notice = "Documento duplicado".into();
             }
             Some(Action::Patch(data)) => {
                 api(db, "/api/docs", Some(data))?;
                 self.list = None;
+                self.search_cache = None;
             }
-            Some(Action::Refresh) => self.list = None,
+            Some(Action::Properties(id)) => {
+                let doc = api(db, &format!("/api/docs/{id}"), None)?;
+                self.properties = Some(Properties::from_value(&doc));
+            }
+            Some(Action::Toggle(id)) => {
+                if !self.selected.remove(&id) {
+                    self.selected.insert(id);
+                }
+            }
+            Some(Action::ExportSelected(ext)) => self.export_selected(db, ext, notice)?,
+            Some(Action::PermanentDelete(id)) => self.confirm_delete = Some(id),
+            Some(Action::Refresh) => {
+                self.list = None;
+                self.templates = None;
+                self.search_cache = None;
+            }
             None => return Ok(()),
         }
         ui.ctx().request_repaint();
@@ -617,14 +1134,14 @@ impl Library {
                 Err(e) => Err(e),
             }
         } else {
-            self.gallery(ui, db, search)
+            self.gallery(ui, db, search, notice)
         };
         if let Err(e) = result {
             *notice = format!("Documentos · {e}");
         }
     }
 }
-fn document_row(ui: &mut Ui, item: &Value, id: i64) -> Option<Action> {
+fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Action> {
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 64.), egui::Sense::click());
     if !ui.is_rect_visible(r) {
@@ -654,6 +1171,10 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64) -> Option<Action> {
     let roomy = ui.available_width() > 610.;
     let width = (ui.available_width() - if roomy { 315. } else { 154. }).max(40.);
     let preview = field(item, "preview");
+    let mut checked = selected;
+    if ui.checkbox(&mut checked, "").changed() {
+        action = Some(Action::Toggle(id));
+    }
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.add_space(10.);
@@ -667,13 +1188,25 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64) -> Option<Action> {
             .truncate()
             .selectable(false),
         );
+        let meta = [
+            field(item, "folder"),
+            field(item, "tags"),
+        ]
+        .iter()
+        .filter(|value| !value.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let preview_owned = if preview.is_empty() {
+            "Documento vacío".to_owned()
+        } else if meta.is_empty() {
+            preview.to_owned()
+        } else {
+            format!("{meta} — {preview}")
+        };
         ui.add(
             egui::Label::new(
-                RichText::new(if preview.is_empty() {
-                    "Documento vacío"
-                } else {
-                    preview
-                })
+                RichText::new(preview_owned)
                 .size(13.)
                 .color(look::muted()),
             )
@@ -683,6 +1216,16 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64) -> Option<Action> {
     });
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if item["trash"] == true {
+            ui.menu_button("···", |ui| {
+                if ui.button("Propiedades").clicked() {
+                    action = Some(Action::Properties(id));
+                    ui.close_menu();
+                }
+                if ui.button("Borrar para siempre").clicked() {
+                    action = Some(Action::PermanentDelete(id));
+                    ui.close_menu();
+                }
+            });
             if ui.button("Restaurar").clicked() {
                 action = Some(Action::Patch(json!({"id":id,"trash":false})));
             }
@@ -694,6 +1237,10 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64) -> Option<Action> {
                 }
                 if ui.button("Duplicar").clicked() {
                     action = Some(Action::Duplicate(id));
+                    ui.close_menu();
+                }
+                if ui.button("Propiedades").clicked() {
+                    action = Some(Action::Properties(id));
                     ui.close_menu();
                 }
                 if ui.button("Mover a la papelera").clicked() {
@@ -921,7 +1468,7 @@ fn document_row_hit_targets() {
                         ui.next_widget_position(),
                         vec2(ui.available_width(), 64.),
                     );
-                    selected = document_row(ui, &json!({"title":"Notas","preview":"Una nota"}), 23);
+                    selected = document_row(ui, &json!({"title":"Notas","preview":"Una nota"}), 23, false);
                 });
             },
         );
@@ -940,7 +1487,7 @@ fn document_row_hit_targets() {
     };
     for pos in [
         r.left_top() + vec2(2., 2.),
-        r.left_top() + vec2(30., 40.),
+        r.left_top() + vec2(80., 40.),
         r.center(),
         r.right_bottom() - vec2(2., 2.),
     ] {

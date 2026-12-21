@@ -2,6 +2,13 @@ use eframe::egui::{self, Color32 as C, vec2};
 use rusqlite::Connection;
 use std::cell::Cell;
 thread_local! {static DARK:Cell<bool>=const{Cell::new(false)};}
+thread_local! {static CONTRAST:Cell<bool>=const{Cell::new(false)};}
+pub fn set_contrast(on: bool) {
+    CONTRAST.set(on);
+}
+pub fn contrast() -> bool {
+    CONTRAST.get()
+}
 pub fn dark() -> bool {
     DARK.get()
 }
@@ -15,9 +22,15 @@ pub fn panel() -> C {
     choose(C::WHITE, C::from_rgb(25, 34, 52))
 }
 pub fn ink() -> C {
+    if contrast() {
+        return choose(C::BLACK, C::WHITE);
+    }
     choose(C::from_rgb(24, 36, 61), C::from_rgb(235, 241, 253))
 }
 pub fn muted() -> C {
+    if contrast() {
+        return choose(C::from_rgb(35, 45, 65), C::from_rgb(225, 233, 248));
+    }
     choose(C::from_rgb(82, 99, 128), C::from_rgb(168, 185, 211))
 }
 pub fn accent() -> C {
@@ -30,6 +43,9 @@ pub fn hover() -> C {
     choose(C::from_rgb(230, 239, 254), C::from_rgb(41, 54, 79))
 }
 pub fn line() -> C {
+    if contrast() {
+        return choose(C::from_rgb(110, 125, 155), C::from_rgb(150, 170, 205));
+    }
     choose(C::from_rgb(221, 230, 242), C::from_rgb(49, 62, 86))
 }
 pub fn text(c: C) -> C {
