@@ -1,4 +1,4 @@
-BRISA 1.5  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.5.1  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -63,6 +63,8 @@ Pulsa en la fila de un documento para abrirlo. Selecciona texto para cambiar el 
 
 También puedes arrastrar archivos PNG o JPEG desde el explorador y soltarlos sobre el editor. Para colocar una imagen, arrástrala con el ratón; «Restablecer posición» la devuelve a su sitio. La posición se guarda y se conserva al exportar.
 
-El selector de tipo de letra incluye 33 familias: Liberation Sans, Serif y Mono, más 30 familias incluidas de Google Fonts (Lato, Poppins, Crimson Text, PT Sans, PT Serif, Fira Sans, IBM Plex Serif, IBM Plex Mono, Cardo, Cantarell, Scada, Spectral, Titillium Web, Philosopher, Prompt, Quattrocento, Rajdhani, Amiri, Enriqueta, Economica, Hind, Cabin Condensed, Bebas Neue, Pacifico, Lobster, Great Vibes, Sacramento, Bangers, Courgette y Patrick Hand). Las fuentes van integradas en la aplicación. El PDF sigue usando fuentes estándar y aproxima las nuevas familias.
+Los controles de una imagen (como el selector de ancho en píxeles), de una tabla y de una tarea solo aparecen cuando ese elemento está seleccionado. Haz clic en la imagen, en una celda o en una tarea para mostrarlos. El botón «Deshacer» retrocede al último cambio del documento y «Rehacer» lo recupera.
+
+El selector de tipo de letra incluye 72 familias: Liberation Sans, Serif y Mono, más 69 familias incluidas de Google Fonts. Entre las clásicas compatibles con Word están Carlito (Calibri), Caladea (Cambria), Gelasio (Georgia), Tinos (Times New Roman), Arimo (Arial), Cousine y Comic Neue (Comic Sans). También incluye favoritas de Google Docs como Roboto, Open Sans, Montserrat, Lora, Merriweather, Playfair Display, EB Garamond, Oswald, Raleway, Nunito, Inter, Rubik, Bitter, Quicksand, Caveat, Dancing Script, Ubuntu y muchas más, además de las familias anteriores como Lato, Poppins, Crimson Text, PT Sans, Fira Sans, IBM Plex, Spectral, Cardo, Amiri o Bebas Neue. Las fuentes van integradas en la aplicación. El PDF sigue usando fuentes estándar y aproxima las nuevas familias.
 
 El autoguardado es local y está siempre activo: no hay botón Guardar ni atajo de guardado manual. Los cambios se guardan solos mientras escribes o mueves imágenes, y también al volver o cerrar. Usa Historial para volver a una versión anterior. Los documentos admiten hasta 16 MB con las imágenes incluidas, con un máximo de 24 imágenes. Conserva los originales al importar documentos de otras aplicaciones. DOCX admite hasta 10 MiB y tablas sencillas; conserva el nombre de las nuevas tipografías. Los diseños complejos pueden variar. El PDF usa fuentes estándar y sustituye los caracteres que no puede representar. HTML conserva las imágenes incrustadas. TXT solo incluye texto.

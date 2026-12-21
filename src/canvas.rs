@@ -3,15 +3,16 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use eframe::egui::{self, RichText, TextEdit, TextureHandle, Ui, vec2};
 use regex::Regex;
-use std::{io::Cursor, path::Path};
+use std::{io::Cursor, path::Path, sync::Arc};
 pub const MARKER: &str = "<!--brisa-document-1-->";
 const SEP: &str = "<!--brisa-block-->";
+#[derive(Clone)]
 enum Block {
     Text(Text),
     Table(Vec<Vec<String>>),
     Task(bool, String),
     Picture {
-        data: String,
+        data: Arc<str>,
         width: u32,
         x: f32,
         y: f32,
@@ -61,10 +62,10 @@ impl Block {
             "La imagen supera 8 MB tras optimizarla"
         );
         Ok(Self::Picture {
-            data: format!(
+            data: Arc::from(format!(
                 "data:image/{extension};base64,{}",
                 B64.encode(out.into_inner())
-            ),
+            )),
             width: pic.width().clamp(60, 540),
             x: 0.,
             y: 0.,
@@ -125,6 +126,33 @@ impl Block {
         }
     }
 }
+fn same_blocks(a: &[Block], b: &[Block]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).all(|(x, y)| match (x, y) {
+        (Block::Text(a), Block::Text(b)) => a.html() == b.html(),
+        (Block::Table(a), Block::Table(b)) => a == b,
+        (Block::Task(ad, at), Block::Task(bd, bt)) => ad == bd && at == bt,
+        (
+            Block::Picture {
+                data: ad,
+                width: aw,
+                x: ax,
+                y: ay,
+                ..
+            },
+            Block::Picture {
+                data: bd,
+                width: bw,
+                x: bx,
+                y: by,
+                ..
+            },
+        ) => Arc::ptr_eq(ad, bd) && aw == bw && ax == bx && ay == by,
+        _ => false,
+    })
+}
 pub struct Editor {
     blocks: Vec<Block>,
     active: usize,
@@ -136,6 +164,10 @@ pub struct Editor {
     words: usize,
     chars: usize,
     focus: Option<usize>,
+    undo: Vec<Vec<Block>>,
+    redo: Vec<Vec<Block>>,
+    pointer_down: bool,
+    gesture_recorded: bool,
 }
 impl Editor {
     pub fn new(html: &str) -> Self {
@@ -192,7 +224,7 @@ impl Editor {
                         }
                     }
                     Block::Picture {
-                        data,
+                        data: Arc::from(data),
                         width,
                         x,
                         y,
@@ -242,6 +274,10 @@ impl Editor {
             words: 0,
             chars: 0,
             focus: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pointer_down: false,
+            gesture_recorded: false,
         };
         ed.recount();
         ed
@@ -250,6 +286,29 @@ impl Editor {
         let t = self.text();
         self.words = t.split_whitespace().count();
         self.chars = t.chars().count()
+    }
+    fn remember(&mut self, snapshot: Vec<Block>) {
+        if self.undo.len() >= 40 {
+            self.undo.remove(0);
+        }
+        self.undo.push(snapshot);
+        self.redo.clear();
+    }
+    fn undo_once(&mut self) {
+        if let Some(previous) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.blocks, previous));
+            self.active = self.active.min(self.blocks.len().saturating_sub(1));
+            self.focus = None;
+            self.removed = None;
+        }
+    }
+    fn redo_once(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.blocks, next));
+            self.active = self.active.min(self.blocks.len().saturating_sub(1));
+            self.focus = None;
+            self.removed = None;
+        }
     }
     pub fn text(&self) -> String {
         self.blocks
@@ -334,6 +393,14 @@ impl Editor {
     }
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         let mut changed = false;
+        let down = ui.input(|i| i.pointer.any_down());
+        if down && !self.pointer_down {
+            self.gesture_recorded = false;
+        }
+        self.pointer_down = down;
+        let before = self.blocks.clone();
+        let mut undo_click = false;
+        let mut redo_click = false;
         let dropping = ui.input(|i| !i.raw.hovered_files.is_empty());
         let dropped: Vec<_> = ui.input(|i| {
             i.raw
@@ -417,6 +484,21 @@ impl Editor {
                     })
                     .response
                     .on_hover_text("Márgenes de la vista");
+                    ui.separator();
+                    if ui
+                        .add_enabled(!self.undo.is_empty(), egui::Button::new("Deshacer"))
+                        .on_hover_text("Retroceder al último cambio")
+                        .clicked()
+                    {
+                        undo_click = true;
+                    }
+                    if ui
+                        .add_enabled(!self.redo.is_empty(), egui::Button::new("Rehacer"))
+                        .on_hover_text("Rehacer el último cambio deshecho")
+                        .clicked()
+                    {
+                        redo_click = true;
+                    }
                     if self.removed.is_some() && ui.button("Recuperar bloque").clicked() {
                         let (i, b) = self.removed.take().unwrap();
                         self.active = i.min(self.blocks.len());
@@ -429,6 +511,16 @@ impl Editor {
                     ));
                 });
             });
+        let mut history_action = false;
+        if undo_click {
+            self.undo_once();
+            changed = true;
+            history_action = true;
+        } else if redo_click {
+            self.redo_once();
+            changed = true;
+            history_action = true;
+        }
         if !self.warning.is_empty() {
             ui.colored_label(look::accent(), &self.warning);
         }
@@ -461,15 +553,21 @@ impl Editor {
  changed|=t.body(ui,if i+1==count{if i==0{38}else{6}}else{1});active=t.focused(ui);
  }
  Block::Task(done,line)=>{
+ let selected=self.active==i;
  ui.horizontal(|ui|{
  let c=ui.checkbox(done,"");changed|=c.changed();active|=c.clicked();
- let edit=ui.add(TextEdit::singleline(line).desired_width((ui.available_width()-110.).max(40.)).hint_text("Escribe una tarea").text_color(if *done{look::muted()}else{look::ink()}));
+ let room=ui.available_width()-if selected{110.}else{4.};
+ let edit=ui.add(TextEdit::singleline(line).desired_width(room.max(40.)).hint_text("Escribe una tarea").text_color(if *done{look::muted()}else{look::ink()}));
  if self.focus==Some(i){edit.request_focus();edit.scroll_to_me(None);self.focus=None}
  active|=edit.has_focus()||edit.clicked();changed|=edit.changed();
- tools(ui,&mut action);
+ if selected {
+     tools(ui,&mut action);
+ }
  if edit.lost_focus()&&ui.input(|s|s.key_pressed(egui::Key::Enter)){action=Some((i,2))}
  });}
  Block::Table(rows)=>{
+ let selected=self.active==i;
+ if selected {
  ui.horizontal_wrapped(|ui|{
  ui.small(format!("Tabla   {} × {}",rows.len(),rows[0].len()));
  if ui.small_button("+ Fila").clicked(){rows.push(vec![String::new();rows[0].len()]);changed=true}
@@ -478,6 +576,7 @@ impl Editor {
  if rows[0].len()>1 && rows.iter().all(|r|r.last().unwrap().is_empty())&&ui.small_button("− Columna").clicked(){for r in rows.iter_mut(){r.pop();}changed=true}
  tools(ui,&mut action);
  });
+ }
  let w=((ui.available_width()-2.)/rows[0].len() as f32-10.).max(44.);
  egui::ScrollArea::horizontal().id_salt("cells").show(ui,|ui|{
  ui.spacing_mut().item_spacing=egui::Vec2::ZERO;
@@ -492,6 +591,8 @@ impl Editor {
  });
  }
  Block::Picture{data,width,x,y,texture,failed}=>{
+ let selected=self.active==i;
+ if selected {
  ui.horizontal_wrapped(|ui|{
  ui.small("Imagen · arrástrala para moverla");
  ui.small("Ancho");changed|=ui.add(egui::Slider::new(width,60..=700).suffix(" px")).changed();
@@ -500,6 +601,7 @@ impl Editor {
  }
  tools(ui,&mut action);
  });
+ }
  if texture.is_none()&& !*failed{
  let img=B64.decode(data.split_once(',').unwrap().1).ok().and_then(|b|raster(&b).ok());
  if let Some(img)=img{
@@ -527,7 +629,7 @@ impl Editor {
      changed=true;
  }
  if resp.hovered(){ui.ctx().set_cursor_icon(if resp.dragged(){egui::CursorIcon::Grabbing}else{egui::CursorIcon::Grab});}
- active|=resp.clicked();
+ active|=resp.clicked()||resp.dragged();
  let p=ui.painter();
  p.rect_filled(rect.expand(2.),3.,look::panel());
  p.image(tex.id(),rect,egui::Rect::from_min_max(egui::pos2(0.,0.),egui::pos2(1.,1.)),egui::Color32::WHITE);
@@ -563,6 +665,13 @@ impl Editor {
             changed = true;
         }
         if changed {
+            if !history_action && !same_blocks(&before, &self.blocks) {
+                let coalesce = down && self.gesture_recorded;
+                if !coalesce {
+                    self.remember(before);
+                }
+                self.gesture_recorded = true;
+            }
             self.recount()
         }
         if dropping && ui.rect_contains_pointer(ui.max_rect()) {
@@ -656,6 +765,19 @@ mod tests {
         let before = saved.blocks.len();
         assert!(saved.insert_path(std::path::Path::new("no-existe.png")).is_err());
         assert_eq!(saved.blocks.len(), before);
+    }
+    #[test]
+    fn deshacer_y_rehacer_bloques() {
+        let mut doc = Editor::new("<p>Base</p>");
+        let before = doc.blocks.clone();
+        doc.insert(Block::Task(false, "Nueva tarea".into()));
+        assert!(doc.text().contains("Nueva tarea"));
+        doc.remember(before);
+        doc.undo_once();
+        assert!(!doc.text().contains("Nueva tarea"));
+        assert!(doc.text().contains("Base"));
+        doc.redo_once();
+        assert!(doc.text().contains("Nueva tarea"));
     }
     #[test]
     fn external_images_not_embedded() {

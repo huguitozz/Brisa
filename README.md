@@ -2,21 +2,23 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.5.0
+## Descargar Brisa 1.5.1
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.0/brisa_1.5.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.5.0_amd64.deb` desde Descargas. |
-| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.0/brisa-1.5.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
+| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.1/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.1/brisa_1.5.1_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.5.1_amd64.deb` desde Descargas. |
+| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.1/brisa-1.5.1-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.5.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.5.1/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
 
-## Novedades de la versión 1.5
+## Novedades de la versión 1.5.1
 
 - **Arrastra imágenes directamente al editor**: suelta archivos PNG o JPEG desde el explorador sobre Documentos. También puedes seguir insertándolas con el botón **Imagen**.
 - **Mueve las imágenes libremente con el ratón**: arrástralas por la página para colocarlas donde quieras. El botón **Restablecer posición** devuelve la imagen a su sitio. La posición se conserva en el documento y en las exportaciones.
-- **33 familias tipográficas incluidas**: además de Liberation Sans, Serif y Mono, el selector ofrece 30 familias de Google Fonts con licencia SIL OFL, como Lato, Poppins, Crimson Text, PT Sans, Fira Sans, IBM Plex, Spectral, Cardo, Amiri, Bebas Neue, Pacifico, Lobster o Great Vibes. Cada texto conserva su tipografía y el nombre se mantiene al exportar a DOCX.
+- **72 familias tipográficas incluidas**: además de Liberation Sans, Serif y Mono, el selector ofrece 69 familias de Google Fonts con licencia SIL OFL. Incluye clásicas compatibles con Word como Carlito (Calibri), Caladea (Cambria), Gelasio (Georgia), Tinos (Times New Roman), Arimo (Arial), Cousine y Comic Neue (Comic Sans), además de favoritas de Google Docs como Roboto, Open Sans, Montserrat, Lora, Merriweather, Playfair Display, EB Garamond, Oswald, Raleway, Nunito, Inter, Rubik, Bitter, Source Sans 3 y muchas más. Cada texto conserva su tipografía y el nombre se mantiene al exportar a DOCX.
+- **Controles solo para el elemento seleccionado**: el selector de ancho en píxeles de una imagen y los controles de tablas y tareas aparecen únicamente cuando ese elemento está seleccionado, dejando el documento despejado.
+- **Deshacer y rehacer**: el botón **Deshacer** retrocede al último cambio del documento; **Rehacer** lo recupera. También se conserva el historial de versiones.
 - **Apartado Configuración**: reúne en un solo lugar el modo claro u oscuro, la cuenta y la opción de añadir o conectar correo, la ruta de la base local, la creación de copias de seguridad y la información del editor. **Crear copia** pasa a estar dentro de Configuración.
 - **Solo autoguardado**: se retiran el botón Guardar y el atajo Ctrl+S. Los documentos se guardan automáticamente al escribir o modificar imágenes; al volver o cerrar se guardan los cambios pendientes.
 - Se conservan las cuentas, los mensajes, los documentos y los formatos existentes. El PDF mantiene las fuentes estándar y aproxima las nuevas tipografías a serif, sans-serif o monoespaciada.
@@ -45,10 +47,11 @@ Abre una plantilla o documento pulsando en cualquier parte de la tarjeta o fila.
 
 ![Editor con una tabla, tareas e imagen en una sesión de prueba](assets/editor.png)
 
-- Selecciona texto para elegir entre 33 familias de letra, seis niveles de encabezados, tamaños, colores, resaltado, subíndice y superíndice.
+- Selecciona texto para elegir entre 72 familias de letra, seis niveles de encabezados, tamaños, colores, resaltado, subíndice y superíndice.
 - Ajusta la alineación del bloque y el interlineado del párrafo. Añade viñetas o numeración.
 - Inserta tablas editables, imágenes locales redimensionables y tareas marcables. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas.
 - Arrastra PNG o JPEG directamente al documento y mueve las imágenes libremente con el ratón.
+- Pulsa **Deshacer** para retroceder al último cambio o **Rehacer** para recuperarlo. Los controles de ancho de imagen, tablas y tareas aparecen solo al seleccionar cada elemento.
 - Consulta el recuento de palabras y caracteres, el historial y el estado del autoguardado. No hay guardado manual: los cambios se guardan solos.
 
 Las capturas usan datos de prueba. Los instaladores se entregan vacíos.
@@ -85,7 +88,7 @@ Usa **Configuración > Crear copia de seguridad** antes de actualizar y cierra B
 | Windows | `%LOCALAPPDATA%\Brisa\datos\brisa.sqlite` |
 | Linux | `$XDG_DATA_HOME/brisa/brisa.sqlite` o `~/.local/share/brisa/brisa.sqlite` |
 
-[Descargas de la versión anterior](downloads/v1.4.0)
+[Descargas de la versión anterior (1.5.0)](downloads/v1.5.0)
 
 ## Compilar
 

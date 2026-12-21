@@ -578,6 +578,7 @@ enum Action {
     Color(Color32),
     Reset,
 }
+#[derive(Clone)]
 pub struct Editor {
     original: String,
     page: Page,

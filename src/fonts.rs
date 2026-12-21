@@ -33,7 +33,7 @@ pub static FACES: &[Face] = &[
     face!(
         "Liberation Serif",
         "serif",
-        &["times new roman", "times", "georgia", "serif", "times-roman"],
+        &["times new roman", "times", "serif", "times-roman"],
         "LiberationSerif-Regular.ttf",
         "LiberationSerif-Bold.ttf"
     ),
@@ -44,6 +44,76 @@ pub static FACES: &[Face] = &[
         "LiberationMono-Regular.ttf",
         "LiberationMono-Bold.ttf"
     ),
+    face!(
+        "Carlito",
+        "sans-serif",
+        &["calibri"],
+        "Carlito-Regular.ttf",
+        "Carlito-Bold.ttf"
+    ),
+    face!(
+        "Caladea",
+        "serif",
+        &["cambria"],
+        "Caladea-Regular.ttf",
+        "Caladea-Bold.ttf"
+    ),
+    face!(
+        "Gelasio",
+        "serif",
+        &["georgia"],
+        "Gelasio-Regular.ttf",
+        "Gelasio-Bold.ttf"
+    ),
+    face!(
+        "Cousine",
+        "monospace",
+        &[],
+        "Cousine-Regular.ttf",
+        "Cousine-Bold.ttf"
+    ),
+    face!(
+        "Tinos",
+        "serif",
+        &[],
+        "Tinos-Regular.ttf",
+        "Tinos-Bold.ttf"
+    ),
+    face!(
+        "Arimo",
+        "sans-serif",
+        &[],
+        "Arimo-Regular.ttf",
+        "Arimo-Bold.ttf"
+    ),
+    face!(
+        "Comic Neue",
+        "cursive",
+        &["comic sans", "comic sans ms"],
+        "ComicNeue-Regular.ttf",
+        "ComicNeue-Bold.ttf"
+    ),
+    face!(
+        "Roboto",
+        "sans-serif",
+        &[],
+        "Roboto-Regular.ttf",
+        "Roboto-Bold.ttf"
+    ),
+    face!(
+        "Open Sans",
+        "sans-serif",
+        &[],
+        "OpenSans-Regular.ttf",
+        "OpenSans-Bold.ttf"
+    ),
+    face!(
+        "Montserrat",
+        "sans-serif",
+        &[],
+        "Montserrat-Regular.ttf",
+        "Montserrat-Bold.ttf"
+    ),
     face!("Lato", "sans-serif", &[], "Lato-Regular.ttf", "Lato-Bold.ttf"),
     face!(
         "Poppins",
@@ -51,6 +121,209 @@ pub static FACES: &[Face] = &[
         &[],
         "Poppins-Regular.ttf",
         "Poppins-Bold.ttf"
+    ),
+    face!(
+        "Merriweather",
+        "serif",
+        &[],
+        "Merriweather-Regular.ttf",
+        "Merriweather-Bold.ttf"
+    ),
+    face!(
+        "Lora",
+        "serif",
+        &[],
+        "Lora-Regular.ttf",
+        "Lora-Bold.ttf"
+    ),
+    face!(
+        "Playfair Display",
+        "serif",
+        &[],
+        "PlayfairDisplay-Regular.ttf",
+        "PlayfairDisplay-Bold.ttf"
+    ),
+    face!(
+        "Raleway",
+        "sans-serif",
+        &[],
+        "Raleway-Regular.ttf",
+        "Raleway-Bold.ttf"
+    ),
+    face!(
+        "Nunito",
+        "sans-serif",
+        &[],
+        "Nunito-Regular.ttf",
+        "Nunito-Bold.ttf"
+    ),
+    face!(
+        "Oswald",
+        "sans-serif",
+        &[],
+        "Oswald-Regular.ttf",
+        "Oswald-Bold.ttf"
+    ),
+    face!(
+        "EB Garamond",
+        "serif",
+        &[],
+        "EBGaramond-Regular.ttf",
+        "EBGaramond-Bold.ttf"
+    ),
+    face!(
+        "Libre Baskerville",
+        "serif",
+        &[],
+        "LibreBaskerville-Regular.ttf",
+        "LibreBaskerville-Bold.ttf"
+    ),
+    face!(
+        "Source Sans 3",
+        "sans-serif",
+        &[],
+        "SourceSans3-Regular.ttf",
+        "SourceSans3-Bold.ttf"
+    ),
+    face!(
+        "Noto Sans",
+        "sans-serif",
+        &[],
+        "NotoSans-Regular.ttf",
+        "NotoSans-Bold.ttf"
+    ),
+    face!(
+        "Noto Serif",
+        "serif",
+        &[],
+        "NotoSerif-Regular.ttf",
+        "NotoSerif-Bold.ttf"
+    ),
+    face!(
+        "Work Sans",
+        "sans-serif",
+        &[],
+        "WorkSans-Regular.ttf",
+        "WorkSans-Bold.ttf"
+    ),
+    face!(
+        "DM Sans",
+        "sans-serif",
+        &[],
+        "DMSans-Regular.ttf",
+        "DMSans-Bold.ttf"
+    ),
+    face!(
+        "Libre Franklin",
+        "sans-serif",
+        &[],
+        "LibreFranklin-Regular.ttf",
+        "LibreFranklin-Bold.ttf"
+    ),
+    face!(
+        "Josefin Sans",
+        "sans-serif",
+        &[],
+        "JosefinSans-Regular.ttf",
+        "JosefinSans-Bold.ttf"
+    ),
+    face!(
+        "Rubik",
+        "sans-serif",
+        &[],
+        "Rubik-Regular.ttf",
+        "Rubik-Bold.ttf"
+    ),
+    face!(
+        "Karla",
+        "sans-serif",
+        &[],
+        "Karla-Regular.ttf",
+        "Karla-Bold.ttf"
+    ),
+    face!(
+        "Mulish",
+        "sans-serif",
+        &[],
+        "Mulish-Regular.ttf",
+        "Mulish-Bold.ttf"
+    ),
+    face!(
+        "Manrope",
+        "sans-serif",
+        &[],
+        "Manrope-Regular.ttf",
+        "Manrope-Bold.ttf"
+    ),
+    face!(
+        "Outfit",
+        "sans-serif",
+        &[],
+        "Outfit-Regular.ttf",
+        "Outfit-Bold.ttf"
+    ),
+    face!(
+        "Space Grotesk",
+        "sans-serif",
+        &[],
+        "SpaceGrotesk-Regular.ttf",
+        "SpaceGrotesk-Bold.ttf"
+    ),
+    face!(
+        "Bitter",
+        "serif",
+        &[],
+        "Bitter-Regular.ttf",
+        "Bitter-Bold.ttf"
+    ),
+    face!(
+        "Crimson Pro",
+        "serif",
+        &[],
+        "CrimsonPro-Regular.ttf",
+        "CrimsonPro-Bold.ttf"
+    ),
+    face!(
+        "Inter",
+        "sans-serif",
+        &[],
+        "Inter-Regular.ttf",
+        "Inter-Bold.ttf"
+    ),
+    face!(
+        "Archivo",
+        "sans-serif",
+        &[],
+        "Archivo-Regular.ttf",
+        "Archivo-Bold.ttf"
+    ),
+    face!(
+        "Quicksand",
+        "sans-serif",
+        &[],
+        "Quicksand-Regular.ttf",
+        "Quicksand-Bold.ttf"
+    ),
+    face!(
+        "Caveat",
+        "cursive",
+        &[],
+        "Caveat-Regular.ttf",
+        "Caveat-Bold.ttf"
+    ),
+    face!(
+        "Dancing Script",
+        "cursive",
+        &[],
+        "DancingScript-Regular.ttf",
+        "DancingScript-Bold.ttf"
+    ),
+    face!(
+        "Ubuntu",
+        "sans-serif",
+        &[],
+        "Ubuntu-Regular.ttf",
+        "Ubuntu-Bold.ttf"
     ),
     face!(
         "Crimson Text",
@@ -218,6 +491,7 @@ pub static FACES: &[Face] = &[
         "PatrickHand-Regular.ttf",
         "PatrickHand-Regular.ttf"
     ),
+
 ];
 
 fn clean(s: &str) -> String {
@@ -333,7 +607,11 @@ pub fn install(fonts: &mut eframe::egui::FontDefinitions) {
 
 #[test]
 fn fuentes_conocidas_y_aproximadas() {
-    assert_eq!(FACES.len(), 33);
+    assert_eq!(FACES.len(), 72);
+    assert_eq!(canonical("Calibri"), "Carlito");
+    assert_eq!(canonical("Cambria"), "Caladea");
+    assert_eq!(canonical("Georgia"), "Gelasio");
+    assert_eq!(canonical("Comic Sans MS"), "Comic Neue");
     assert_eq!(find("Liberation Serif,serif"), 1);
     assert_eq!(find("Arial"), 0);
     assert_eq!(find("Courier New"), 2);
