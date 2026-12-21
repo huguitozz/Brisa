@@ -2,15 +2,24 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.4.0
+## Descargar Brisa 1.5.0
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.4.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.4.0/brisa_1.4.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.4.0_amd64.deb` desde Descargas. |
-| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.4.0/brisa-1.4.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
+| Windows | [Instalador EXE](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.0/Brisa-Instalar-x64.exe) | Abre el asistente y busca Brisa en Inicio. La instalación es por usuario. El instalador carece de firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Paquete DEB](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.0/brisa_1.5.0_amd64.deb) | Abre el paquete o ejecuta `sudo apt install ./brisa_1.5.0_amd64.deb` desde Descargas. |
+| Arch, Fedora y otros Linux compatibles | [Archivo TAR.XZ](https://github.com/huguitozz/Brisa/raw/refs/heads/main/downloads/v1.5.0/brisa-1.5.0-linux-x86_64.tar.xz) | Extrae el archivo, entra en la carpeta `brisa` y ejecuta `./instalar-linux.sh` sin sudo. |
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.4.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.5.0/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.5
+
+- **Arrastra imágenes directamente al editor**: suelta archivos PNG o JPEG desde el explorador sobre Documentos. También puedes seguir insertándolas con el botón **Imagen**.
+- **Mueve las imágenes libremente con el ratón**: arrástralas por la página para colocarlas donde quieras. El botón **Restablecer posición** devuelve la imagen a su sitio. La posición se conserva en el documento y en las exportaciones.
+- **33 familias tipográficas incluidas**: además de Liberation Sans, Serif y Mono, el selector ofrece 30 familias de Google Fonts con licencia SIL OFL, como Lato, Poppins, Crimson Text, PT Sans, Fira Sans, IBM Plex, Spectral, Cardo, Amiri, Bebas Neue, Pacifico, Lobster o Great Vibes. Cada texto conserva su tipografía y el nombre se mantiene al exportar a DOCX.
+- **Apartado Configuración**: reúne en un solo lugar el modo claro u oscuro, la cuenta y la opción de añadir o conectar correo, la ruta de la base local, la creación de copias de seguridad y la información del editor. **Crear copia** pasa a estar dentro de Configuración.
+- **Solo autoguardado**: se retiran el botón Guardar y el atajo Ctrl+S. Los documentos se guardan automáticamente al escribir o modificar imágenes; al volver o cerrar se guardan los cambios pendientes.
+- Se conservan las cuentas, los mensajes, los documentos y los formatos existentes. El PDF mantiene las fuentes estándar y aproxima las nuevas tipografías a serif, sans-serif o monoespaciada.
 
 ## Novedades de la versión 1.4
 
@@ -36,10 +45,11 @@ Abre una plantilla o documento pulsando en cualquier parte de la tarjeta o fila.
 
 ![Editor con una tabla, tareas e imagen en una sesión de prueba](assets/editor.png)
 
-- Selecciona texto para elegir entre tres familias de letra, seis niveles de encabezados, tamaños, colores, resaltado, subíndice y superíndice.
+- Selecciona texto para elegir entre 33 familias de letra, seis niveles de encabezados, tamaños, colores, resaltado, subíndice y superíndice.
 - Ajusta la alineación del bloque y el interlineado del párrafo. Añade viñetas o numeración.
 - Inserta tablas editables, imágenes locales redimensionables y tareas marcables. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas.
-- Consulta el recuento de palabras y caracteres, el historial y el estado del autoguardado.
+- Arrastra PNG o JPEG directamente al documento y mueve las imágenes libremente con el ratón.
+- Consulta el recuento de palabras y caracteres, el historial y el estado del autoguardado. No hay guardado manual: los cambios se guardan solos.
 
 Las capturas usan datos de prueba. Los instaladores se entregan vacíos.
 
@@ -66,16 +76,16 @@ Se omiten los mensajes de más de 12 MiB. El estado de lectura se importa al rec
 
 ## Documentos y datos
 
-El editor funciona sin conexión, conserva versiones y exporta a DOCX, HTML, TXT y PDF con formato. Las tablas de Word admiten celdas simples. El PDF utiliza fuentes estándar y sustituye los caracteres que quedan fuera de WinAnsi. El formato complejo de los documentos importados puede variar. Conserva los originales. Puedes alternar el modo claro y oscuro.
+El editor funciona sin conexión, conserva versiones y exporta a DOCX, HTML, TXT y PDF con formato. Las tablas de Word admiten celdas simples. El PDF utiliza fuentes estándar y sustituye los caracteres que quedan fuera de WinAnsi. El formato complejo de los documentos importados puede variar. Conserva los originales. Puedes alternar el modo claro y oscuro y gestionar la cuenta y las copias desde **Configuración**.
 
-Usa **Crear copia** antes de actualizar y cierra Brisa al instalar. Los perfiles comparten la base local. Tanto esta como las copias contienen mensajes y documentos sin cifrar. La desinstalación conserva tus datos.
+Usa **Configuración > Crear copia de seguridad** antes de actualizar y cierra Brisa al instalar. Los perfiles comparten la base local. Tanto esta como las copias contienen mensajes y documentos sin cifrar. La desinstalación conserva tus datos.
 
 | Sistema | Base de datos |
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\Brisa\datos\brisa.sqlite` |
 | Linux | `$XDG_DATA_HOME/brisa/brisa.sqlite` o `~/.local/share/brisa/brisa.sqlite` |
 
-[Descargas de la versión anterior](downloads/v1.3.0)
+[Descargas de la versión anterior](downloads/v1.4.0)
 
 ## Compilar
 

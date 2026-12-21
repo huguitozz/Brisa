@@ -1,12 +1,12 @@
-BRISA 1.4  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.5  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
 En Windows ejecuta Brisa-Instalar-x64.exe. La instalación es para tu usuario. Busca Brisa en Inicio. Puedes quitarla en Configuración > Aplicaciones > Aplicaciones instaladas. El instalador no lleva firma digital.
 
-La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se guarda en %LOCALAPPDATA%\Brisa\datos\brisa.sqlite y se conserva al desinstalar. Guarda una copia desde «Crear copia» antes de cambiar de versión. Las copias y la base contienen el correo y los documentos sin cifrar. Los buzones locales comparten el acceso.
+La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se guarda en %LOCALAPPDATA%\Brisa\datos\brisa.sqlite y se conserva al desinstalar. Guarda una copia desde «Configuración > Crear copia de seguridad» antes de cambiar de versión. Las copias y la base contienen el correo y los documentos sin cifrar. Los buzones locales comparten el acceso.
 
-Si usabas la edición portátil, pulsa «Crear copia» en la antigua y ciérrala. Instala Brisa sin abrirla al terminar. Pulsa Win+R, escribe %LOCALAPPDATA% y entra en Brisa\datos. Crea estas dos carpetas si faltan. Copia allí la copia de seguridad con el nombre brisa.sqlite. No sobrescribas datos existentes. Si ya abriste la nueva edición, ciérrala y mueve su carpeta datos a otro sitio antes de restaurar. Conserva el original.
+Si usabas la edición portátil, pulsa «Configuración > Crear copia de seguridad» en la antigua y ciérrala. Instala Brisa sin abrirla al terminar. Pulsa Win+R, escribe %LOCALAPPDATA% y entra en Brisa\datos. Crea estas dos carpetas si faltan. Copia allí la copia de seguridad con el nombre brisa.sqlite. No sobrescribas datos existentes. Si ya abriste la nueva edición, ciérrala y mueve su carpeta datos a otro sitio antes de restaurar. Conserva el original.
 
 En Debian 13 o Ubuntu 24.04 x64 instala el paquete .deb. En otras distribuciones compatibles con glibc 2.39 y OpenSSL 3, extrae el archivo tar.xz y abre una terminal en la carpeta brisa. Ejecuta ./instalar-linux.sh sin sudo. Para quitarlo usa ./instalar-linux.sh --desinstalar. La carpeta de datos es $XDG_DATA_HOME/brisa o ~/.local/share/brisa. Si vienes de la edición portátil, cierra ambos programas y guarda una copia anterior como brisa.sqlite en esa carpeta sin sobrescribir tus datos.
 
@@ -53,8 +53,16 @@ Brisa conserva las versiones HTML y de texto al recibir o importar mensajes. Cam
 
 Si instalaste una versión anterior, conecta la cuenta, abre un mensaje y pulsa «Recuperar formato original». Brisa solo añade el HTML si encuentra una coincidencia inequívoca en INBOX. Si el original ya no está disponible o solo incluía texto, se conserva la vista de texto.
 
+Configuración
+-------------
+Pulsa «Configuración» en la cabecera. Desde ese apartado puedes cambiar entre modo claro y oscuro, consultar la cuenta activa y añadir o conectar otro correo, ver la ruta de la base local, crear una copia de seguridad y consultar cómo funciona el editor. La configuración de apariencia se conserva entre sesiones.
+
 Documentos
 ----------
 Pulsa en la fila de un documento para abrirlo. Selecciona texto para cambiar el estilo o sitúa el cursor para escribir con el formato elegido. Usa Insertar para añadir bloques de texto, tablas, imágenes PNG/JPEG y listas de tareas. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas. Para quitar la última fila o columna de una tabla, vacíala primero. Los márgenes ajustan la vista.
 
-El autoguardado es local. Usa Historial para volver a una versión anterior. Los documentos admiten hasta 16 MB con las imágenes incluidas, con un máximo de 24 imágenes. Conserva los originales al importar documentos de otras aplicaciones. DOCX admite hasta 10 MiB y tablas sencillas. Los diseños complejos pueden variar. El PDF usa fuentes estándar y sustituye los caracteres que no puede representar. HTML conserva las imágenes incrustadas. TXT solo incluye texto.
+También puedes arrastrar archivos PNG o JPEG desde el explorador y soltarlos sobre el editor. Para colocar una imagen, arrástrala con el ratón; «Restablecer posición» la devuelve a su sitio. La posición se guarda y se conserva al exportar.
+
+El selector de tipo de letra incluye 33 familias: Liberation Sans, Serif y Mono, más 30 familias incluidas de Google Fonts (Lato, Poppins, Crimson Text, PT Sans, PT Serif, Fira Sans, IBM Plex Serif, IBM Plex Mono, Cardo, Cantarell, Scada, Spectral, Titillium Web, Philosopher, Prompt, Quattrocento, Rajdhani, Amiri, Enriqueta, Economica, Hind, Cabin Condensed, Bebas Neue, Pacifico, Lobster, Great Vibes, Sacramento, Bangers, Courgette y Patrick Hand). Las fuentes van integradas en la aplicación. El PDF sigue usando fuentes estándar y aproxima las nuevas familias.
+
+El autoguardado es local y está siempre activo: no hay botón Guardar ni atajo de guardado manual. Los cambios se guardan solos mientras escribes o mueves imágenes, y también al volver o cerrar. Usa Historial para volver a una versión anterior. Los documentos admiten hasta 16 MB con las imágenes incluidas, con un máximo de 24 imágenes. Conserva los originales al importar documentos de otras aplicaciones. DOCX admite hasta 10 MiB y tablas sencillas; conserva el nombre de las nuevas tipografías. Los diseños complejos pueden variar. El PDF usa fuentes estándar y sustituye los caracteres que no puede representar. HTML conserva las imágenes incrustadas. TXT solo incluye texto.

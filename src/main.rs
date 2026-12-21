@@ -3,6 +3,7 @@ mod docs;
 mod canvas;
 mod mailview;
 mod editor;
+mod fonts;
 mod imap;
 mod inbox;
 mod library;
@@ -108,52 +109,14 @@ struct Brisa {
     mail: inbox::Inbox,
     docs: library::Library,
     is_docs: bool,
+    settings_open: bool,
     search: String,
     notice: String,
 }
 
 fn theme(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "regular".into(),
-        egui::FontData::from_static(include_bytes!("../fonts/LiberationSans-Regular.ttf")).into(),
-    );
-    fonts.font_data.insert(
-        "bold".into(),
-        egui::FontData::from_static(include_bytes!("../fonts/LiberationSans-Bold.ttf")).into(),
-    );
-    let p = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
-    p.insert(0, "regular".into());
-    let mut bold = p.clone();
-    bold.insert(0, "bold".into());
-    fonts.families.insert(FontFamily::Name("Bold".into()), bold);
-    for (name, data) in [
-        (
-            "Serif",
-            &include_bytes!("../fonts/LiberationSerif-Regular.ttf")[..],
-        ),
-        (
-            "Serif Bold",
-            &include_bytes!("../fonts/LiberationSerif-Bold.ttf")[..],
-        ),
-        (
-            "Mono",
-            &include_bytes!("../fonts/LiberationMono-Regular.ttf")[..],
-        ),
-        (
-            "Mono Bold",
-            &include_bytes!("../fonts/LiberationMono-Bold.ttf")[..],
-        ),
-    ] {
-        fonts
-            .font_data
-            .insert(name.into(), egui::FontData::from_static(data).into());
-        let mut fallback = fonts.families[&FontFamily::Proportional].clone();
-        fallback.insert(0, name.into());
-        fonts
-            .families
-            .insert(FontFamily::Name(name.into()), fallback);
-    }
+    crate::fonts::install(&mut fonts);
     ctx.set_fonts(fonts);
 }
 impl Brisa {
@@ -214,30 +177,130 @@ impl Brisa {
                 self.search.clear();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                look::switch(ui, &self.db);
                 if ui
                     .add_sized(
-                        [116., 36.],
-                        egui::Button::new("Crear copia").corner_radius(10),
+                        [128., 36.],
+                        egui::Button::new("Configuración").corner_radius(10),
                     )
+                    .on_hover_text("Apariencia, cuenta, datos y editor")
                     .clicked()
                 {
-                    let name = format!(
-                        "brisa-{}.sqlite",
-                        chrono::Local::now().format("%Y-%m-%d-%H%M%S")
-                    );
-                    if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
-                        self.notice = match self
-                            .flush()
-                            .and_then(|_| backup(&self.db, &self.path, &dest))
-                        {
-                            Ok(()) => format!("Copia guardada en {}", dest.display()),
-                            Err(e) => format!("No se pudo guardar la copia. {e}"),
-                        };
-                    }
+                    self.settings_open = true;
                 }
             });
         });
+    }
+    fn settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut make_backup = false;
+        let mut connect = None;
+        let account: String = self
+            .db
+            .query_row("SELECT me FROM active_profile WHERE id=1", [], |r| r.get(0))
+            .unwrap_or_default();
+        egui::Window::new("Configuración")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.)
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("APARIENCIA")
+                        .size(11.)
+                        .strong()
+                        .color(look::muted()),
+                );
+                ui.add_space(2.);
+                look::switch(ui, &self.db);
+                ui.add_space(10.);
+                ui.separator();
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new("CUENTA Y CORREO")
+                        .size(11.)
+                        .strong()
+                        .color(look::muted()),
+                );
+                if account.is_empty() {
+                    ui.label("Todavía no hay una cuenta activa.");
+                } else {
+                    ui.label(format!("Cuenta activa: {account}"));
+                }
+                ui.label(
+                    RichText::new(
+                        "Puedes añadir otro buzón o conectar una cuenta de correo. Las contraseñas solo se conservan durante esta sesión.",
+                    )
+                    .small()
+                    .color(look::muted()),
+                );
+                if ui.button("Añadir o conectar correo").clicked() {
+                    connect = Some(account.clone());
+                }
+                ui.add_space(10.);
+                ui.separator();
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new("DATOS Y COPIAS")
+                        .size(11.)
+                        .strong()
+                        .color(look::muted()),
+                );
+                ui.label(
+                    RichText::new(format!("Base local: {}", self.path.display()))
+                        .small()
+                        .color(look::muted()),
+                );
+                ui.label(RichText::new("La base y las copias contienen mensajes y documentos sin cifrar.").small().color(look::muted()));
+                if ui.button("Crear copia de seguridad").clicked() {
+                    make_backup = true;
+                }
+                ui.add_space(10.);
+                ui.separator();
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new("EDITOR Y DOCUMENTOS")
+                        .size(11.)
+                        .strong()
+                        .color(look::muted()),
+                );
+                ui.label("El autoguardado está siempre activo: los cambios se guardan solos y no hay que pulsar Guardar.");
+                ui.label(
+                    RichText::new(format!(
+                        "Arrastra imágenes PNG o JPEG al editor y muévelas libremente con el ratón. Hay {} familias tipográficas incluidas.",
+                        crate::fonts::FACES.len()
+                    ))
+                    .small()
+                    .color(look::muted()),
+                );
+            });
+        if make_backup {
+            let name = format!(
+                "brisa-{}.sqlite",
+                chrono::Local::now().format("%Y-%m-%d-%H%M%S")
+            );
+            if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
+                self.notice = match self
+                    .flush()
+                    .and_then(|_| backup(&self.db, &self.path, &dest))
+                {
+                    Ok(()) => format!("Copia guardada en {}", dest.display()),
+                    Err(e) => format!("No se pudo guardar la copia. {e}"),
+                };
+            }
+        }
+        if let Some(email) = connect {
+            let mut setup = setup::Setup::default();
+            setup.email = email;
+            self.setup = Some(setup);
+            self.settings_open = false;
+            ctx.request_repaint();
+        } else {
+            self.settings_open = open;
+        }
     }
 }
 impl eframe::App for Brisa {
@@ -292,6 +355,7 @@ impl eframe::App for Brisa {
                     .inner_margin(egui::Margin::symmetric(18, 0)),
             )
             .show(ctx, |ui| self.header(ui));
+        self.settings(ctx);
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("mensajes")
                 .frame(egui::Frame::new().fill(INK).inner_margin(8))
@@ -385,6 +449,7 @@ fn main() -> Result<()> {
                 mail: Default::default(),
                 docs: Default::default(),
                 is_docs: false,
+                settings_open: false,
                 search: String::new(),
                 notice: String::new(),
             }))

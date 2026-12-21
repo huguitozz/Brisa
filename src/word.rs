@@ -17,20 +17,7 @@ const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessin
 const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 
 fn font_name(css: &str) -> &'static str {
-    match css
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(['\'', '"'])
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "liberation mono" | "consolas" | "courier new" | "monospace" => "Liberation Mono",
-        "liberation serif" | "times new roman" | "georgia" | "serif" => "Liberation Serif",
-        "liberation sans" | "arial" | "sans-serif" => "Liberation Sans",
-        _ => "",
-    }
+    crate::fonts::canonical(css)
 }
 
 fn dimensions(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
@@ -730,12 +717,11 @@ fn unpack(data: &str) -> Result<String> {
                     .find(|n| n.has_tag_name((WORD, "rFonts")))
                     .and_then(|n| n.attribute((WORD, "ascii")))
                 {
-                    match font_name(font) {
-                        "Liberation Serif" => style.push_str("font-family:Liberation Serif,serif;"),
-                        "Liberation Mono" => {
-                            style.push_str("font-family:Liberation Mono,monospace;")
+                    let name = font_name(font);
+                    if let Some(face) = crate::fonts::FACES.iter().find(|f| f.name == name) {
+                        if face.name != "Liberation Sans" {
+                            style.push_str(&format!("font-family:{},{};", face.name, face.generic));
                         }
-                        _ => (),
                     }
                 }
                 if !matches!(prop(rp, "highlight"), "" | "none") {
@@ -851,6 +837,21 @@ mod tests {
                 expected.chars().take(55).collect::<String>()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fuentes_nuevas_roundtrip() -> Result<()> {
+        let source = r#"<p><span style="font-family:Lato,sans-serif;">Hola Lato</span> <span style="font-family:IBM Plex Mono,monospace;">código</span></p>"#;
+        let data = pack(source)?;
+        let mut zip = ZipArchive::new(Cursor::new(B64.decode(&data)?))?;
+        let mut xml = String::new();
+        zip.by_name("word/document.xml")?.read_to_string(&mut xml)?;
+        assert!(xml.contains(r#"w:ascii="Lato""#), "{xml}");
+        assert!(xml.contains(r#"w:ascii="IBM Plex Mono""#), "{xml}");
+        let round = unpack(&data)?;
+        assert!(round.contains("font-family:Lato,sans-serif;"), "{round}");
+        assert!(round.contains("font-family:IBM Plex Mono,monospace;"), "{round}");
         Ok(())
     }
 

@@ -1,9 +1,9 @@
 use crate::{editor::Editor as Text, look};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use eframe::egui::{self, RichText, TextEdit, TextureHandle, Ui};
+use eframe::egui::{self, RichText, TextEdit, TextureHandle, Ui, vec2};
 use regex::Regex;
-use std::io::Cursor;
+use std::{io::Cursor, path::Path};
 pub const MARKER: &str = "<!--brisa-document-1-->";
 const SEP: &str = "<!--brisa-block-->";
 enum Block {
@@ -13,6 +13,8 @@ enum Block {
     Picture {
         data: String,
         width: u32,
+        x: f32,
+        y: f32,
         texture: Option<TextureHandle>,
         failed: bool,
     },
@@ -64,6 +66,8 @@ impl Block {
                 B64.encode(out.into_inner())
             ),
             width: pic.width().clamp(60, 540),
+            x: 0.,
+            y: 0.,
             texture: None,
             failed: false,
         })
@@ -94,7 +98,18 @@ impl Block {
                 }
                 out + "</table>"
             }
-            Self::Picture { data, width, .. } => format!(r#"<img width="{width}" src="{data}"/>"#),
+            Self::Picture {
+                data, width, x, y, ..
+            } => {
+                let mut out = format!(r#"<img width="{width}""#);
+                let x = x.round() as i32;
+                let y = y.round() as i32;
+                if x != 0 || y != 0 {
+                    out.push_str(&format!(r#" data-x="{x}" data-y="{y}""#));
+                }
+                out.push_str(&format!(r#" src="{data}"/>"#));
+                out
+            }
         }
     }
     fn plain(&self) -> String {
@@ -125,7 +140,8 @@ pub struct Editor {
 impl Editor {
     pub fn new(html: &str) -> Self {
         let mut blocks = vec![];
-        let special=Regex::new(r#"(?s)<table>.*?</table>|<img width="[0-9]+" src="data:image/(?:jpeg|png);base64,[A-Za-z0-9+/=]+"/>|<p data-task="[01]">[☑☐] [^<]*</p>"#).unwrap();
+        let special = Regex::new(r#"(?s)<table>.*?</table>|<img\b[^>]*\bwidth="[0-9]+"[^>]*\bsrc="data:image/(?:jpeg|png);base64,[A-Za-z0-9+/=]+"[^>]*/>|<p data-task="[01]">[☑☐] [^<]*</p>"#).unwrap();
+        let attrs = Regex::new(r#"([a-z-]+)="([^"]*)""#).unwrap();
         let cell = Regex::new(r"(?s)<td>([^<]*)</td>").unwrap();
         let mut text_count = 0;
         let mut images = 0;
@@ -161,10 +177,25 @@ impl Editor {
                     Block::Table(rows)
                 } else if raw.starts_with("<img") {
                     images += 1;
-                    let parts: Vec<_> = raw.split('"').collect();
+                    let mut data = String::new();
+                    let (mut width, mut x, mut y) = (420u32, 0f32, 0f32);
+                    for a in attrs.captures_iter(raw) {
+                        let value = &a[2];
+                        match &a[1] {
+                            "src" => data = value.into(),
+                            "width" => {
+                                width = value.parse::<u32>().unwrap_or(420).clamp(40, 700)
+                            }
+                            "data-x" => x = value.parse::<f32>().unwrap_or(0.),
+                            "data-y" => y = value.parse::<f32>().unwrap_or(0.),
+                            _ => (),
+                        }
+                    }
                     Block::Picture {
-                        data: parts[3].into(),
-                        width: parts[1].parse::<u32>().unwrap_or(420).clamp(40, 700),
+                        data,
+                        width,
+                        x,
+                        y,
                         texture: None,
                         failed: images > 24,
                     }
@@ -262,13 +293,16 @@ impl Editor {
         }
         self.active = index;
     }
-    fn pick(&mut self) -> Result<bool> {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Imágenes", &["jpg", "jpeg", "png"])
-            .pick_file()
-        else {
-            return Ok(false);
-        };
+    fn insert_path(&mut self, path: &Path) -> Result<bool> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        ensure!(
+            matches!(ext.as_str(), "jpg" | "jpeg" | "png"),
+            "Solo se admiten imágenes PNG o JPEG."
+        );
         ensure!(
             path.metadata()?.len() < 32_000_000,
             "El archivo supera 32 MB"
@@ -289,8 +323,31 @@ impl Editor {
         self.insert(block);
         Ok(true)
     }
+    fn pick(&mut self) -> Result<bool> {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Imágenes", &["jpg", "jpeg", "png"])
+            .pick_file()
+        else {
+            return Ok(false);
+        };
+        self.insert_path(&path)
+    }
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         let mut changed = false;
+        let dropping = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let dropped: Vec<_> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            match self.insert_path(&path) {
+                Ok(v) => changed |= v,
+                Err(e) => self.warning = e.to_string(),
+            }
+        }
         egui::Frame::new()
             .fill(look::panel())
             .inner_margin(6)
@@ -434,9 +491,14 @@ impl Editor {
  }
  });
  }
- Block::Picture{data,width,texture,failed}=>{
- ui.horizontal(|ui|{
- ui.small("Ancho");changed|=ui.add(egui::Slider::new(width,60..=700).suffix(" px")).changed();tools(ui,&mut action);
+ Block::Picture{data,width,x,y,texture,failed}=>{
+ ui.horizontal_wrapped(|ui|{
+ ui.small("Imagen · arrástrala para moverla");
+ ui.small("Ancho");changed|=ui.add(egui::Slider::new(width,60..=700).suffix(" px")).changed();
+ if (*x != 0. || *y != 0.) && ui.small_button("Restablecer posición").clicked() {
+     *x=0.; *y=0.; changed=true;
+ }
+ tools(ui,&mut action);
  });
  if texture.is_none()&& !*failed{
  let img=B64.decode(data.split_once(',').unwrap().1).ok().and_then(|b|raster(&b).ok());
@@ -446,8 +508,33 @@ impl Editor {
  }else{*failed=true}
  }
  if let Some(tex)=texture{
- let size=tex.size_vec2();let factor=(*width as f32).min(ui.available_width())/size.x;
- active=ui.add(egui::Image::new((tex.id(),size*factor)).sense(egui::Sense::click())).clicked()
+ let size=tex.size_vec2();
+ let avail=ui.available_width();
+ let factor=(*width as f32).min(avail)/size.x.max(1.);
+ let display=size*factor;
+ let xmax=(avail-display.x).max(0.);
+ let ymin=-(display.y-24.).max(0.);
+ let ymax=1200.;
+ *x=x.clamp(0.,xmax);
+ *y=y.clamp(ymin,ymax);
+ let (slot,_) = ui.allocate_exact_size(vec2(avail,display.y+8.+(*y).max(0.)),egui::Sense::hover());
+ let rect=egui::Rect::from_min_size(slot.min+vec2(*x,*y),display);
+ let resp=ui.interact(rect,ui.id().with("imagen"),egui::Sense::click_and_drag());
+ if resp.dragged(){
+     let d=resp.drag_delta();
+     *x=(*x+d.x).clamp(0.,xmax);
+     *y=(*y+d.y).clamp(ymin,ymax);
+     changed=true;
+ }
+ if resp.hovered(){ui.ctx().set_cursor_icon(if resp.dragged(){egui::CursorIcon::Grabbing}else{egui::CursorIcon::Grab});}
+ active|=resp.clicked();
+ let p=ui.painter();
+ p.rect_filled(rect.expand(2.),3.,look::panel());
+ p.image(tex.id(),rect,egui::Rect::from_min_max(egui::pos2(0.,0.),egui::pos2(1.,1.)),egui::Color32::WHITE);
+ if resp.hovered()||resp.dragged(){
+     p.rect_stroke(rect.expand(2.),3.,egui::Stroke::new(1.5_f32,look::accent()),egui::StrokeKind::Inside);
+ }
+ let _=resp.on_hover_text("Arrastra para mover la imagen libremente por la página");
  }else{ui.small("No se pudo mostrar esta imagen.");}
  }
  }
@@ -478,6 +565,28 @@ impl Editor {
         if changed {
             self.recount()
         }
+        if dropping && ui.rect_contains_pointer(ui.max_rect()) {
+            let rect = ui.max_rect().shrink(8.);
+            let p = ui.painter();
+            p.rect_filled(
+                rect,
+                12.,
+                egui::Color32::from_rgba_unmultiplied(36, 92, 229, 42),
+            );
+            p.rect_stroke(
+                rect,
+                12.,
+                egui::Stroke::new(2.0_f32, look::accent()),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Suelta las imágenes PNG o JPEG para insertarlas",
+                egui::FontId::proportional(17.),
+                look::ink(),
+            );
+        }
         changed
     }
 }
@@ -492,13 +601,61 @@ mod tests {
             vec!["A".into(), "B".into()],
             vec!["1".into(), "dos & tres".into()],
         ]));
-        doc.insert(Block::image(include_bytes!("../assets/brisa.png")).unwrap());
+        let mut picture = Block::image(include_bytes!("../assets/brisa.png")).unwrap();
+        if let Block::Picture { x, y, .. } = &mut picture {
+            *x = 42.;
+            *y = -18.;
+        }
+        doc.insert(picture);
         let html = doc.html();
         let saved = Editor::new(&html);
         assert_eq!(saved.text(), doc.text());
         assert_eq!(saved.html(), html);
+        assert!(html.contains(r#"data-x="42" data-y="-18""#));
         assert!(saved.safe_html().contains("data:image/"));
         assert!(crate::pdf::rich(&saved.safe_html()).is_ok());
+    }
+    #[test]
+    fn imagen_se_mueve_y_conserva_posicion() {
+        let tmp = std::env::temp_dir().join(format!("brisa-img-{}.png", std::process::id()));
+        std::fs::write(&tmp, include_bytes!("../assets/brisa.png")).unwrap();
+        let mut doc = Editor::new("");
+        assert!(doc.insert_path(&tmp).unwrap());
+        std::fs::remove_file(&tmp).ok();
+        let (mut x, mut y, width) = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Picture { x, y, width, .. } => Some((*x, *y, *width)),
+                _ => None,
+            })
+            .expect("falta la imagen");
+        assert_eq!((x, y), (0., 0.));
+        assert!((60..=540).contains(&width));
+        x = 37.;
+        y = 120.;
+        doc.blocks
+            .iter_mut()
+            .find_map(|b| match b {
+                Block::Picture { x: px, y: py, .. } => Some((px, py)),
+                _ => None,
+            })
+            .map(|(px, py)| {
+                *px = x;
+                *py = y;
+            })
+            .expect("falta la imagen");
+        let html = doc.html();
+        assert!(html.contains(r#"data-x="37" data-y="120""#), "{html}");
+        let mut saved = Editor::new(&html);
+        let moved = saved.blocks.iter().find_map(|b| match b {
+            Block::Picture { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        });
+        assert_eq!(moved, Some((37., 120.)));
+        let before = saved.blocks.len();
+        assert!(saved.insert_path(std::path::Path::new("no-existe.png")).is_err());
+        assert_eq!(saved.blocks.len(), before);
     }
     #[test]
     fn external_images_not_embedded() {

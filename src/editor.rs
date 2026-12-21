@@ -28,7 +28,6 @@ const STYLES: [(&str, u8); 7] = [
     ("Encabezado 5", 18),
     ("Encabezado 6", 17),
 ];
-const FACES: [&str; 3] = ["Liberation Sans", "Liberation Serif", "Liberation Mono"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Alignment {
@@ -83,22 +82,14 @@ impl Style {
         self.flags & flag != 0
     }
     fn family(self, registered: bool) -> egui::FontFamily {
-        use egui::FontFamily::*;
         if !registered {
             return if self.face == 2 {
-                Monospace
+                egui::FontFamily::Monospace
             } else {
-                Proportional
+                egui::FontFamily::Proportional
             };
         }
-        match (self.face, self.has(B)) {
-            (1, false) => Name("Serif".into()),
-            (1, true) => Name("Serif Bold".into()),
-            (2, false) => Name("Mono".into()),
-            (2, true) => Name("Mono Bold".into()),
-            (_, true) => Name("Bold".into()),
-            _ => Proportional,
-        }
+        crate::fonts::family(self.face as usize, self.has(B))
     }
     fn css(&mut self, key: &str, v: &str) {
         match key {
@@ -107,18 +98,7 @@ impl Style {
                     self.color = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
                 }
             }
-            "font-family" | "face" => {
-                self.face = if v.contains("mono") || v.contains("courier") {
-                    2
-                } else if (v.contains("serif") && !v.contains("sans"))
-                    || v.contains("times")
-                    || v.contains("georgia")
-                {
-                    1
-                } else {
-                    0
-                };
-            }
+            "font-family" | "face" => self.face = crate::fonts::find(v).min(255) as u8,
             "line-height" => {
                 let ratio = if let Some(value) = v.strip_suffix('%') {
                     value.parse::<f32>().ok()
@@ -165,11 +145,11 @@ impl Style {
         }
         let mut attr = String::new();
         if self.face != 0 {
-            attr.push_str(if self.face == 1 {
-                "font-family:Liberation Serif,serif;"
-            } else {
-                "font-family:Liberation Mono,monospace;"
-            });
+            let face = crate::fonts::face(self.face as usize);
+            attr.push_str(&format!(
+                "font-family:{},{};",
+                face.name, face.generic
+            ));
         }
         if self.spacing != 145 {
             attr.push_str(&format!("line-height:{:.2};", self.spacing as f32 / 100.));
@@ -819,15 +799,17 @@ impl Editor {
                         })
                         .response
                         .on_hover_text("Estilo de párrafo");
+                    let face_idx = (active.face as usize).min(crate::fonts::FACES.len() - 1);
                     egui::ComboBox::from_id_salt(self.id.with("face"))
-                        .width(147.)
-                        .selected_text(FACES[active.face as usize])
+                        .width(180.)
+                        .height(430.)
+                        .selected_text(crate::fonts::FACES[face_idx].name)
                         .show_ui(ui, |ui| {
                             let registered = ui.fonts(|f| {
                                 f.families()
-                                    .contains(&egui::FontFamily::Name("Serif".into()))
+                                    .contains(&egui::FontFamily::Name("Bold".into()))
                             });
-                            for (i, name) in FACES.iter().enumerate() {
+                            for (i, face) in crate::fonts::FACES.iter().enumerate() {
                                 let family = Style {
                                     face: i as u8,
                                     ..Default::default()
@@ -835,8 +817,8 @@ impl Editor {
                                 .family(registered);
                                 if ui
                                     .selectable_label(
-                                        active.face == i as u8,
-                                        RichText::new(*name).family(family).size(16.),
+                                        face_idx == i,
+                                        RichText::new(face.name).family(family).size(16.),
                                     )
                                     .clicked()
                                 {
@@ -845,7 +827,10 @@ impl Editor {
                             }
                         })
                         .response
-                        .on_hover_text("Tipo de letra");
+                        .on_hover_text(format!(
+                            "Tipo de letra · {} familias disponibles",
+                            crate::fonts::FACES.len()
+                        ));
                     egui::ComboBox::from_id_salt(self.id.with("size"))
                         .width(65.)
                         .selected_text(format!("{} px", active.size))
@@ -1096,6 +1081,20 @@ mod tests {
         assert_eq!(loaded.text(), "Música");
         assert_eq!(tail.text(), " y café\nTexto");
         assert!(tail.html().contains("<h3"));
+    }
+    #[test]
+    fn fuentes_ampliadas_persist() {
+        let mut e = Editor::new("<p>Hola</p>");
+        e.page.sel = 0..4;
+        let idx = crate::fonts::FACES
+            .iter()
+            .position(|f| f.name == "Lato")
+            .unwrap() as u8;
+        assert!(e.apply(Action::Face(idx)));
+        let html = e.html();
+        assert!(html.contains("font-family:Lato,sans-serif;"), "{html}");
+        let loaded = Editor::new(&html);
+        assert_eq!(crate::fonts::face(loaded.page.styles[0].face as usize).name, "Lato");
     }
     #[test]
     fn shorter_lines_align_with_cursor() {

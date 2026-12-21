@@ -183,9 +183,7 @@ impl Open {
     }
     fn page(&mut self, ui: &mut Ui, db: &Connection, notice: &mut String) -> Result<bool> {
         let mut back = false;
-        let mut save = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         let mut versions = false;
-        let mut copy = false;
         let mut export = None;
         let mut changed = false;
         panel().show(ui, |ui| {
@@ -203,17 +201,13 @@ impl Open {
                     .changed();
                 ui.label(
                     RichText::new(if self.dirty {
-                        "Sin guardar"
+                        "Autoguardando…"
                     } else {
-                        "Guardado"
+                        "Guardado automáticamente"
                     })
                     .small()
                     .color(look::muted()),
                 );
-                save |= ui.button("Guardar").on_hover_text("Ctrl + S").clicked();
-                if self.dirty && self.due.is_none() {
-                    copy = ui.button("Guardar como copia").clicked();
-                }
                 versions = ui.button("Historial").clicked();
                 ui.menu_button("Exportar", |ui| {
                     for (ext, label) in [
@@ -239,28 +233,18 @@ impl Open {
             self.dirty = true;
             self.due = Some(Instant::now() + Duration::from_millis(650));
         }
-        if copy {
-            let title = format!("Copia de {}", self.title);
-            let fresh = api(
-                db,
-                "/api/docs",
-                Some(json!({"title":title,"html":self.editor.html()})),
-            )?;
-            *self = Self::new(fresh)?;
-            *notice = "Copia guardada. El original se ha conservado.".into();
-        }
         if let Some(ext) = export {
             self.export(db, ext, notice)?;
         }
         if let Some(due) = self.due {
             let delay = due.saturating_duration_since(Instant::now());
             if delay.is_zero() {
-                save = true
+                self.save(db)?;
             } else {
                 ui.ctx().request_repaint_after(delay);
             }
         }
-        if save || versions || back {
+        if versions || back {
             self.save(db)?;
         }
         if back {
