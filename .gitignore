@@ -1,0 +1,17 @@
+/target/
+/datos/
+*.sqlite*
+*.db
+*.db-*
+*.pem
+*.key
+.env
+.env.*
+*.log
+*.exe
+*.deb
+*.tar.gz
+*.zip
+.DS_Store
+.vscode/
+.idea/
