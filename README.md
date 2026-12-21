@@ -12,6 +12,13 @@
 
 Linux requiere glibc 2.39 o posterior, OpenSSL 3 y un entorno gráfico con OpenGL. Para verificar una descarga compara su [SHA-256](downloads/v1.5.1/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
 
+## Novedades en desarrollo
+
+- **Buscador de correo con filtros**: busca en esta vista o en todas las carpetas (sin la papelera), limita el texto a remitente, asunto, cuerpo o adjuntos, filtra por fecha (hoy, 7 o 30 días, este año), destacados y mensajes con adjuntos, y ordena por fecha, remitente o asunto. Admite operadores como `de:`, `asunto:`, `etiqueta:`, `con:adjunto`, `sin:leer`, `es:destacado` y `despues:2026-01-01`, frases entre comillas y búsqueda sin acentos. La selección de mensajes se conserva al filtrar.
+- **Documentos paginados**: el editor muestra hojas A4 separadas con su número de página, como saldrán al exportar, en vez de una hoja infinita. El texto fluye de página en página, hay **Salto de página** manual (se respeta en PDF y DOCX), zoom de la hoja y contador de páginas y tiempo de lectura.
+- **Corrector ortográfico sin conexión**: subraya las palabras no reconocidas y ofrece sugerencias e ignorar por documento. El panel **Corrector** permite poner el idioma de cada documento: español, English, català, euskara, français o Deutsch. Los diccionarios Hunspell van incluidos (ver `dicts/README.md` para fuentes y licencias).
+- **Plantillas con estructura**: Apuntes, Proyecto y Reunión traen ahora datos iniciales, secciones completas, tablas de seguimiento y tareas marcables, no solo un título y dos encabezados.
+
 ## Novedades de la versión 1.5.1
 
 - **Arrastra imágenes directamente al editor**: suelta archivos PNG o JPEG desde el explorador sobre Documentos. También puedes seguir insertándolas con el botón **Imagen**.

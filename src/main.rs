@@ -12,6 +12,7 @@ mod mail;
 mod pdf;
 mod provider;
 mod setup;
+mod spell;
 mod sync;
 mod word;
 
@@ -268,6 +269,13 @@ impl Brisa {
                         .color(look::muted()),
                 );
                 ui.label("El autoguardado está siempre activo: los cambios se guardan solos y no hay que pulsar Guardar.");
+                ui.label(
+                    RichText::new(
+                        "Los documentos se editan en páginas A4 numeradas. El panel Corrector pone el idioma de cada documento (español, English, català, euskara, français o Deutsch) y subraya los errores sin conexión.",
+                    )
+                    .small()
+                    .color(look::muted()),
+                );
                 ui.label(
                     RichText::new(format!(
                         "Arrastra imágenes PNG o JPEG al editor y muévelas libremente con el ratón. Hay {} familias tipográficas incluidas.",

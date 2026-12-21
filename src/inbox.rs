@@ -59,6 +59,216 @@ fn tag_color(label: &str) -> Color {
         _ => Color::from_rgb(176, 82, 16),
     }
 }
+/// Normaliza para buscar sin distinguir mayúsculas ni acentos (la ñ se
+/// equipara a la n, como en los buscadores de correo habituales).
+fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+/// Filtros del buscador de correo, además del texto libre de la cabecera.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct MailFilter {
+    /// Buscar en todas las carpetas (salvo la papelera) y no solo en la vista.
+    everywhere: bool,
+    /// 0 todo · 1 remitente · 2 asunto · 3 cuerpo · 4 adjuntos.
+    field: usize,
+    starred: bool,
+    attachments: bool,
+    /// 0 cualquier fecha · 1 hoy · 2 últimos 7 días · 3 últimos 30 · 4 este año.
+    period: usize,
+    /// 0 más recientes · 1 más antiguos · 2 remitente · 3 asunto.
+    sort: usize,
+}
+impl MailFilter {
+    fn active(&self) -> usize {
+        self.everywhere as usize
+            + (self.field != 0) as usize
+            + self.starred as usize
+            + self.attachments as usize
+            + (self.period != 0) as usize
+            + (self.sort != 0) as usize
+    }
+}
+
+/// Consulta ya interpretada: términos libres y operadores `de:`, `para:`,
+/// `asunto:`, `etiqueta:`, `con:adjunto`, `sin:leer`, `es:destacado`,
+/// `despues:AAAA-MM-DD` y `antes:AAAA-MM-DD`. Las frases entre comillas se
+/// buscan tal cual.
+#[derive(Default)]
+struct Query {
+    terms: Vec<String>,
+    from: Vec<String>,
+    to: Vec<String>,
+    subject: Vec<String>,
+    label: Vec<String>,
+    attachment: bool,
+    unread: Option<bool>,
+    starred: bool,
+    after: Option<chrono::NaiveDate>,
+    before: Option<chrono::NaiveDate>,
+}
+fn parse_query(raw: &str) -> Query {
+    let mut query = Query::default();
+    let mut rest = raw;
+    while !rest.trim().is_empty() {
+        rest = rest.trim_start();
+        let (token, tail) = if let Some(quoted) = rest.strip_prefix('"') {
+            match quoted.split_once('"') {
+                Some((phrase, tail)) => (phrase.to_string(), tail),
+                None => (quoted.to_string(), ""),
+            }
+        } else {
+            match rest.split_once(char::is_whitespace) {
+                Some((token, tail)) => (token.to_string(), tail),
+                None => (rest.to_string(), ""),
+            }
+        };
+        rest = tail;
+        let folded = fold(&token);
+        let (key, value) = match folded.split_once(':') {
+            Some((key, value)) if !value.is_empty() => (key, value.to_string()),
+            _ => ("", folded.clone()),
+        };
+        match key {
+            "de" | "from" => query.from.push(value),
+            "para" | "to" => query.to.push(value),
+            "asunto" | "subject" => query.subject.push(value),
+            "etiqueta" | "label" => query.label.push(value),
+            "con" if value.starts_with("adjunt") => query.attachment = true,
+            "sin" if value.starts_with("adjunt") => query.attachment = false,
+            "sin" if value == "leer" => query.unread = Some(true),
+            "es" | "is" => match value.as_str() {
+                "noleido" | "sinleer" | "unread" => query.unread = Some(true),
+                "leido" | "read" => query.unread = Some(false),
+                "destacado" | "starred" => query.starred = true,
+                _ => query.terms.push(folded),
+            },
+            "despues" | "after" | "desde" => {
+                query.after = chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok()
+            }
+            "antes" | "before" | "hasta" => {
+                query.before = chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok()
+            }
+            _ => query.terms.push(folded),
+        }
+    }
+    query
+}
+fn message_date(m: &Value) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::parse_from_rfc3339(s(&m["date"]))
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Local).date_naive())
+}
+fn contains_all(haystack: &str, needles: &[String]) -> bool {
+    let haystack = fold(haystack);
+    needles.iter().all(|n| haystack.contains(n))
+}
+/// ¿Pasa el mensaje la vista actual (carpeta o etiqueta), el texto buscado
+/// y los filtros? `today` se pasa para poder probarlo sin depender del reloj.
+fn message_matches(
+    m: &Value,
+    folder: usize,
+    label: &str,
+    unread_only: bool,
+    query: &Query,
+    filter: &MailFilter,
+    today: chrono::NaiveDate,
+) -> bool {
+    let in_view = if filter.everywhere {
+        // En todas las carpetas, pero la papelera solo se busca desde ella.
+        folder == 5 || m["folder"] != "trash"
+    } else {
+        belongs(m, folder, label)
+    };
+    if !in_view
+        || (unread_only && m["unread"] != true)
+        || ((filter.starred || query.starred) && m["starred"] != true)
+        || ((filter.attachments || query.attachment) && arr(&m["attachments"]).is_empty())
+        || query.unread.is_some_and(|u| (m["unread"] == true) != u)
+    {
+        return false;
+    }
+    if !contains_all(s(&m["sender"]), &query.from)
+        || !contains_all(s(&m["to"]), &query.to)
+        || !contains_all(s(&m["subject"]), &query.subject)
+        || !contains_all(s(&m["label"]), &query.label)
+    {
+        return false;
+    }
+    if filter.period != 0 || query.after.is_some() || query.before.is_some() {
+        let Some(date) = message_date(m) else {
+            return false;
+        };
+        let days = (today - date).num_days();
+        let in_period = match filter.period {
+            1 => days == 0,
+            2 => (0..7).contains(&days),
+            3 => (0..30).contains(&days),
+            4 => {
+                use chrono::Datelike;
+                date.year() == today.year() && days >= 0
+            }
+            _ => true,
+        };
+        if !in_period
+            || query.after.is_some_and(|after| date < after)
+            || query.before.is_some_and(|before| date > before)
+        {
+            return false;
+        }
+    }
+    if query.terms.is_empty() {
+        return true;
+    }
+    let attachments = arr(&m["attachments"])
+        .iter()
+        .map(|f| s(&f["name"]))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let haystack = match filter.field {
+        1 => format!("{} {}", s(&m["sender"]), s(&m["to"])),
+        2 => s(&m["subject"]).to_string(),
+        3 => s(&m["body"]).to_string(),
+        4 => attachments,
+        _ => format!(
+            "{} {} {} {} {} {}",
+            s(&m["sender"]),
+            s(&m["to"]),
+            s(&m["subject"]),
+            s(&m["label"]),
+            s(&m["body"]),
+            attachments
+        ),
+    };
+    contains_all(&haystack, &query.terms)
+}
+fn sort_messages(rows: &mut [&Value], sort: usize) {
+    match sort {
+        1 => rows.sort_by(|a, b| s(&a["date"]).cmp(s(&b["date"]))),
+        2 => rows.sort_by_key(|m| fold(s(&m["sender"]))),
+        3 => rows.sort_by_key(|m| fold(subject(m))),
+        _ => rows.sort_by(|a, b| s(&b["date"]).cmp(s(&a["date"]))),
+    }
+}
+fn folder_name(key: &str) -> &'static str {
+    FOLDERS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, name)| *name)
+        .unwrap_or("Correo")
+}
 fn file(path: &Path, max: u64) -> Result<Value> {
     ensure!(
         fs::metadata(path)?.len() <= max,
@@ -267,6 +477,7 @@ pub struct Inbox {
     draft: Option<Draft>,
     query: String,
     unread: bool,
+    filter: MailFilter,
     pub setup_request: Option<String>,
     new_label: String,
     mime: Option<Option<String>>,
@@ -293,6 +504,7 @@ impl Inbox {
                 self.folder = 0;
                 self.label.clear();
                 self.unread = false;
+                self.filter = MailFilter::default();
                 self.reset();
             }
             Command::Update(mut fields) => {
@@ -365,6 +577,7 @@ impl Inbox {
                 self.folder = 0;
                 self.label.clear();
                 self.unread = false;
+                self.filter = MailFilter::default();
                 self.reset();
             }
             Command::Sync => {
@@ -393,6 +606,7 @@ impl Inbox {
                 self.folder = i;
                 self.label.clear();
                 self.unread = false;
+                self.filter.everywhere = false;
                 self.reset();
             }
         }
@@ -410,6 +624,7 @@ impl Inbox {
             if side_entry(ui, label, self.label == label, tag_color(label), None) {
                 self.label = label.into();
                 self.unread = false;
+                self.filter.everywhere = false;
                 self.reset();
             }
         }
@@ -617,21 +832,21 @@ impl Inbox {
             });
     }
     fn list(&mut self, ui: &mut Ui, data: &Value, labels: &BTreeSet<&str>, cmd: &mut Command) {
-        let title = if self.label.is_empty() {
-            FOLDERS[self.folder].1
+        let title = if self.filter.everywhere {
+            "Todos los correos".to_string()
+        } else if self.label.is_empty() {
+            FOLDERS[self.folder].1.to_string()
         } else {
-            &self.label
+            self.label.clone()
         };
         ui.horizontal_wrapped(|ui| {
-            ui.heading(title);
+            ui.heading(&title);
             ui.add_space(12.);
             if ui.selectable_label(!self.unread, "Todos").clicked() {
                 self.unread = false;
-                self.checked.clear();
             }
             if ui.selectable_label(self.unread, "Sin leer").clicked() {
                 self.unread = true;
-                self.checked.clear();
             }
             if ui.button("Actualizar").clicked() {
                 *cmd = if data["imap"] == true {
@@ -641,59 +856,195 @@ impl Inbox {
                 }
             }
         });
-        let terms = self.query.split_whitespace().collect::<Vec<_>>();
-        let rows: Vec<_> = arr(&data["messages"])
+        // Barra de filtros del buscador. La selección se conserva al filtrar.
+        ui.add_space(4.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(Text::new("Buscar").small().color(look::muted()));
+            egui::ComboBox::from_id_salt("filtro_ambito")
+                .width(150.)
+                .selected_text(if self.filter.everywhere {
+                    "En todas las carpetas"
+                } else {
+                    "En esta vista"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.filter.everywhere, false, "En esta vista");
+                    ui.selectable_value(
+                        &mut self.filter.everywhere,
+                        true,
+                        "En todas las carpetas",
+                    );
+                })
+                .response
+                .on_hover_text("Todas las carpetas no incluye la papelera");
+            egui::ComboBox::from_id_salt("filtro_campo")
+                .width(118.)
+                .selected_text(
+                    ["En todo", "Remitente", "Asunto", "Cuerpo", "Adjuntos"][self.filter.field],
+                )
+                .show_ui(ui, |ui| {
+                    for (i, name) in ["En todo", "Remitente", "Asunto", "Cuerpo", "Adjuntos"]
+                        .iter()
+                        .enumerate()
+                    {
+                        ui.selectable_value(&mut self.filter.field, i, *name);
+                    }
+                })
+                .response
+                .on_hover_text("Dónde se busca el texto de la cabecera");
+            egui::ComboBox::from_id_salt("filtro_fecha")
+                .width(128.)
+                .selected_text(
+                    [
+                        "Cualquier fecha",
+                        "Hoy",
+                        "Últimos 7 días",
+                        "Últimos 30 días",
+                        "Este año",
+                    ][self.filter.period],
+                )
+                .show_ui(ui, |ui| {
+                    for (i, name) in [
+                        "Cualquier fecha",
+                        "Hoy",
+                        "Últimos 7 días",
+                        "Últimos 30 días",
+                        "Este año",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        ui.selectable_value(&mut self.filter.period, i, *name);
+                    }
+                });
+            egui::ComboBox::from_id_salt("filtro_orden")
+                .width(132.)
+                .selected_text(
+                    [
+                        "Más recientes",
+                        "Más antiguos",
+                        "Por remitente",
+                        "Por asunto",
+                    ][self.filter.sort],
+                )
+                .show_ui(ui, |ui| {
+                    for (i, name) in [
+                        "Más recientes",
+                        "Más antiguos",
+                        "Por remitente",
+                        "Por asunto",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        ui.selectable_value(&mut self.filter.sort, i, *name);
+                    }
+                })
+                .response
+                .on_hover_text("Orden de los resultados");
+            if ui
+                .selectable_label(self.filter.starred, "★ Destacados")
+                .clicked()
+            {
+                self.filter.starred = !self.filter.starred;
+            }
+            if ui
+                .selectable_label(self.filter.attachments, "Con adjuntos")
+                .clicked()
+            {
+                self.filter.attachments = !self.filter.attachments;
+            }
+            if self.filter.active() > 0 || self.unread {
+                if ui
+                    .small_button("Limpiar filtros")
+                    .on_hover_text("Quita los filtros; el texto buscado se queda")
+                    .clicked()
+                {
+                    self.filter = MailFilter::default();
+                    self.unread = false;
+                }
+            }
+        });
+        let query = parse_query(&self.query);
+        let today = chrono::Local::now().date_naive();
+        let mut rows: Vec<_> = arr(&data["messages"])
             .iter()
             .filter(|m| {
-                if !belongs(m, self.folder, &self.label) || (self.unread && m["unread"] != true) {
-                    return false;
-                }
-                if terms.is_empty() {
-                    return true;
-                }
-                let mut haystack = format!(
-                    "{} {} {} {} {}",
-                    s(&m["sender"]),
-                    s(&m["to"]),
-                    s(&m["subject"]),
-                    s(&m["label"]),
-                    s(&m["body"])
-                );
-                for f in arr(&m["attachments"]) {
-                    haystack.push_str(s(&f["name"]));
-                }
-                let haystack = haystack.to_lowercase();
-                terms.iter().all(|term| haystack.contains(*term))
+                message_matches(
+                    m,
+                    self.folder,
+                    &self.label,
+                    self.unread,
+                    &query,
+                    &self.filter,
+                    today,
+                )
             })
             .collect();
+        sort_messages(&mut rows, self.filter.sort);
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
-            let mut all = !rows.is_empty() && self.checked.len() == rows.len();
+            let visible_checked = rows
+                .iter()
+                .filter(|m| self.checked.contains(&id(m)))
+                .count();
+            let mut all = !rows.is_empty() && visible_checked == rows.len();
             if ui
                 .checkbox(&mut all, "")
-                .on_hover_text("Seleccionar todos")
+                .on_hover_text("Seleccionar los mensajes de esta vista")
                 .changed()
             {
-                self.checked.clear();
-                if all {
-                    self.checked.extend(rows.iter().map(|m| id(m)));
+                for m in &rows {
+                    if all {
+                        self.checked.insert(id(m));
+                    } else {
+                        self.checked.remove(&id(m));
+                    }
                 }
             }
             if self.checked.is_empty() {
+                let active = self.filter.active() + self.unread as usize;
                 ui.label(
                     Text::new(format!(
-                        "{} {}",
+                        "{} {}{}",
                         rows.len(),
                         if rows.len() == 1 {
                             "mensaje"
                         } else {
                             "mensajes"
+                        },
+                        if active > 0 {
+                            format!(
+                                " · {active} {}",
+                                if active == 1 {
+                                    "filtro activo"
+                                } else {
+                                    "filtros activos"
+                                }
+                            )
+                        } else {
+                            String::new()
                         }
                     ))
                     .color(look::muted()),
                 );
+                if !self.query.is_empty() {
+                    ui.label(
+                        Text::new("Operadores: de: asunto: etiqueta: con:adjunto sin:leer es:destacado despues:2026-01-01")
+                            .small()
+                            .color(look::muted()),
+                    );
+                }
             } else {
-                ui.label(self.checked.len().to_string());
+                ui.label(if visible_checked == self.checked.len() {
+                    format!("{} seleccionados", self.checked.len())
+                } else {
+                    format!(
+                        "{} seleccionados · {} en esta vista",
+                        self.checked.len(),
+                        visible_checked
+                    )
+                });
                 let mark = rows
                     .iter()
                     .any(|m| self.checked.contains(&id(m)) && m["unread"] == true);
@@ -702,13 +1053,14 @@ impl Inbox {
         });
         ui.separator();
         if rows.is_empty() {
+            let searching = !self.query.is_empty()
+                || self.filter.active() > 0
+                || self.unread
+                || !self.label.is_empty();
             ui.add_space(44.);
+            let mut clear = false;
             ui.vertical_centered(|ui| {
-                if self.folder == 0
-                    && self.query.is_empty()
-                    && self.label.is_empty()
-                    && !self.unread
-                {
+                if self.folder == 0 && !searching {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(84., 84.), egui::Sense::hover());
                     let p = ui.painter();
                     p.circle_filled(r.center(), 40., look::soft());
@@ -731,10 +1083,24 @@ impl Inbox {
                         })
                         .color(look::muted()),
                     );
+                } else if searching {
+                    ui.heading("Sin resultados");
+                    ui.label(
+                        Text::new(
+                            "Ningún mensaje pasa la búsqueda y los filtros actuales. Prueba en todas las carpetas o quita algún filtro.",
+                        )
+                        .color(look::muted()),
+                    );
+                    ui.add_space(8.);
+                    clear = ui.button("Limpiar filtros").clicked();
                 } else {
                     ui.label("No hay mensajes en esta vista.");
                 }
             });
+            if clear {
+                self.filter = MailFilter::default();
+                self.unread = false;
+            }
             return;
         }
         ScrollArea::vertical()
@@ -744,12 +1110,28 @@ impl Inbox {
                 &self.label,
                 self.unread,
                 &self.query,
+                self.filter.everywhere,
+                self.filter.field,
+                self.filter.starred,
+                self.filter.attachments,
+                self.filter.period,
+                self.filter.sort,
             ))
             .show_rows(ui, 62., rows.len(), |ui, range| {
                 for i in range {
                     let m = rows[i];
                     let key = id(m);
-                    match row(ui, m, s(&data["me"]), self.checked.contains(&key)) {
+                    let folder_tag = self
+                        .filter
+                        .everywhere
+                        .then(|| folder_name(s(&m["folder"])));
+                    match row(
+                        ui,
+                        m,
+                        s(&data["me"]),
+                        self.checked.contains(&key),
+                        folder_tag,
+                    ) {
                         Some(0) => {
                             if !self.checked.remove(&key) {
                                 self.checked.insert(key);
@@ -981,7 +1363,7 @@ fn compact_contacts() {
     );
 }
 
-fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
+fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, folder_tag: Option<&str>) -> Option<u8> {
     use egui::{Align2, FontId, Rect, pos2, vec2};
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 62.), egui::Sense::click());
@@ -1129,7 +1511,7 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool) -> Option<u8> {
             .collect::<String>()
             .replace(['\n', '\r'], " ");
         draw(split, right - 115., y + 11., &preview, 13., look::muted());
-        let tag = s(&m["label"]);
+        let tag = folder_tag.unwrap_or_else(|| s(&m["label"]));
         let suffix = if arr(&m["attachments"]).is_empty() {
             tag.into()
         } else if tag.is_empty() {
@@ -1242,5 +1624,93 @@ mod tests {
         let saved = crate::api(&db, &format!("/api/attachment/{}", id(f)), None)?;
         assert_eq!(saved["data"], "SG9sYQ==");
         Ok(())
+    }
+    #[test]
+    fn buscador_con_filtros_y_operadores() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let mail = json!({
+            "sender":"María Ñúñez <maria@example.org>","to":"hugo@local",
+            "subject":"Examen de catalán","body":"El examen es el lunes en Lleida",
+            "date":"2026-12-20T10:00:00+01:00","folder":"archive",
+            "starred":true,"unread":true,"label":"Estudios",
+            "attachments":[{"name":"temario.pdf","size":10}]
+        });
+        let plain = MailFilter::default();
+        let matches = |raw: &str, filter: &MailFilter| {
+            message_matches(&mail, 0, "", false, &parse_query(raw), filter, today)
+        };
+        // En Recibidos no sale (está archivado); en todas las carpetas, sí.
+        assert!(!matches("examen", &plain));
+        let everywhere = MailFilter {
+            everywhere: true,
+            ..plain
+        };
+        assert!(matches("examen", &everywhere));
+        // Sin acentos y con frase exacta.
+        assert!(matches("catalan \"es el lunes\"", &everywhere));
+        assert!(!matches("\"lunes es el\"", &everywhere));
+        // Operadores.
+        assert!(matches(
+            "de:maria asunto:examen etiqueta:estudios con:adjunto sin:leer es:destacado",
+            &everywhere
+        ));
+        assert!(!matches("de:alex", &everywhere));
+        assert!(matches("despues:2026-12-01 antes:2026-12-31", &everywhere));
+        assert!(!matches("despues:2026-12-21", &everywhere));
+        // Campo limitado: «lleida» está en el cuerpo, no en el asunto.
+        let subject_only = MailFilter {
+            field: 2,
+            ..everywhere
+        };
+        assert!(!matches("lleida", &subject_only));
+        assert!(matches("examen", &subject_only));
+        let attachments_only = MailFilter {
+            field: 4,
+            ..everywhere
+        };
+        assert!(matches("temario", &attachments_only));
+        // Periodo: el correo es de ayer.
+        for (period, expected) in [(1, false), (2, true), (3, true), (4, true)] {
+            let filter = MailFilter {
+                period,
+                ..everywhere
+            };
+            assert_eq!(matches("", &filter), expected, "periodo {period}");
+        }
+        // La papelera no entra en «todas las carpetas» salvo desde ella.
+        let mut trashed = mail.clone();
+        trashed["folder"] = json!("trash");
+        assert!(!message_matches(
+            &trashed,
+            0,
+            "",
+            false,
+            &parse_query(""),
+            &everywhere,
+            today
+        ));
+        assert!(message_matches(
+            &trashed,
+            5,
+            "",
+            false,
+            &parse_query(""),
+            &everywhere,
+            today
+        ));
+    }
+    #[test]
+    fn orden_de_resultados() {
+        let a = json!({"sender":"Zoe","subject":"B","date":"2026-12-01T10:00:00+01:00"});
+        let b = json!({"sender":"Álex","subject":"A","date":"2026-12-20T10:00:00+01:00"});
+        let mut rows = vec![&a, &b];
+        sort_messages(&mut rows, 0);
+        assert_eq!(s(&rows[0]["sender"]), "Álex");
+        sort_messages(&mut rows, 1);
+        assert_eq!(s(&rows[0]["sender"]), "Zoe");
+        sort_messages(&mut rows, 2);
+        assert_eq!(s(&rows[0]["sender"]), "Álex");
+        sort_messages(&mut rows, 3);
+        assert_eq!(s(&rows[0]["subject"]), "A");
     }
 }

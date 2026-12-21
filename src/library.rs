@@ -12,19 +12,116 @@ use std::{
 };
 
 const BLUE: Color32 = Color32::from_rgb(36, 92, 229);
-const TEMPLATES: [(&str, &str); 4] = [
-    ("En blanco", ""),
+/// Plantillas de documento: nombre, descripción para la tarjeta y contenido.
+/// Solo usan elementos que el editor sabe guardar y exportar (encabezados,
+/// listas, tablas y tareas marcables).
+const TEMPLATES: [(&str, &str, &str); 4] = [
+    ("En blanco", "Documento vacío", ""),
     (
         "Apuntes",
-        "<h1>Apuntes de clase</h1><p>Asignatura · Fecha</p><h2>Ideas principales</h2><p>1. Primer concepto</p><p>2. Segundo concepto</p><h2>Preguntas</h2><p>¿Qué me queda por entender?</p>",
+        "Clase, conceptos, dudas y repaso",
+        concat!(
+            "<h1>Apuntes de clase</h1>",
+            "<table><tr><td>Asignatura</td><td>Tema</td><td>Fecha</td></tr>",
+            "<tr><td></td><td></td><td></td></tr></table>",
+            "<h2>Objetivos de la sesión</h2>",
+            "<p data-task=\"0\">☐ Entender la idea principal del tema</p>",
+            "<p data-task=\"0\">☐ Saber resolver un ejercicio de ejemplo</p>",
+            "<p data-task=\"0\">☐ Apuntar las dudas para preguntar</p>",
+            "<h2>Ideas principales</h2>",
+            "<p>1. Primer concepto: qué es y por qué importa.</p>",
+            "<p>2. Segundo concepto: cómo se relaciona con el anterior.</p>",
+            "<p>3. Tercer concepto: ejemplo que lo aclara.</p>",
+            "<h2>Desarrollo</h2>",
+            "<h3>Parte 1</h3><p>Explicación con tus palabras. Si no puedes explicarlo sencillo, aún no lo entiendes.</p>",
+            "<h3>Parte 2</h3><p>Procedimiento paso a paso, fórmulas o reglas que haya que aplicar.</p>",
+            "<h3>Ejemplo resuelto</h3><p>Enunciado, resolución y qué había que fijarse para no fallar.</p>",
+            "<h2>Conceptos clave</h2>",
+            "<table><tr><td>Concepto</td><td>Definición</td><td>Ejemplo</td></tr>",
+            "<tr><td></td><td></td><td></td></tr>",
+            "<tr><td></td><td></td><td></td></tr>",
+            "<tr><td></td><td></td><td></td></tr></table>",
+            "<h2>Dudas</h2>",
+            "<p data-task=\"0\">☐ ¿Qué me queda por entender?</p>",
+            "<p data-task=\"0\">☐ ¿Qué entra seguro en el examen?</p>",
+            "<h2>Resumen en cinco líneas</h2>",
+            "<p>Escribe aquí lo esencial sin mirar los apuntes. Después compáralo y corrige lo que falte.</p>",
+            "<h2>Para repasar</h2>",
+            "<p>1. Pregunta de repaso sobre la idea principal.</p>",
+            "<p>2. Pregunta de repaso sobre el procedimiento.</p>",
+            "<p>3. Ejercicio parecido al de clase, hecho sin ayuda.</p>"
+        ),
     ),
     (
         "Proyecto",
-        "<h1>Plan de proyecto</h1><p>Autor · Fecha</p><h2>Objetivo</h2><p>Describe el resultado que quieres conseguir.</p><h2>Pasos</h2><p>1. Investigación</p><p>2. Desarrollo</p><p>3. Revisión</p>",
+        "Objetivo, plan, riesgos y seguimiento",
+        concat!(
+            "<h1>Plan de proyecto</h1>",
+            "<table><tr><td>Autor o equipo</td><td>Fecha de inicio</td><td>Entrega</td><td>Estado</td></tr>",
+            "<tr><td></td><td></td><td></td><td>En preparación</td></tr></table>",
+            "<h2>Objetivo</h2>",
+            "<p>Qué resultado quieres conseguir, para quién y cómo sabrás que está conseguido.</p>",
+            "<h2>Alcance</h2>",
+            "<h3>Incluye</h3><p>• Lo que sí forma parte del proyecto.</p><p>• Otra cosa que sí entra.</p>",
+            "<h3>No incluye</h3><p>• Lo que queda fuera, para no dispersarse.</p>",
+            "<h2>Plan de trabajo</h2>",
+            "<table><tr><td>Fase</td><td>Tarea</td><td>Responsable</td><td>Fecha</td><td>Estado</td></tr>",
+            "<tr><td>1. Investigación</td><td>Buscar referencias y decidir el enfoque</td><td></td><td></td><td>Pendiente</td></tr>",
+            "<tr><td>2. Desarrollo</td><td>Construir la primera versión completa</td><td></td><td></td><td>Pendiente</td></tr>",
+            "<tr><td>3. Revisión</td><td>Probar, corregir y pulir</td><td></td><td></td><td>Pendiente</td></tr>",
+            "<tr><td>4. Entrega</td><td>Preparar la versión final y presentarla</td><td></td><td></td><td>Pendiente</td></tr></table>",
+            "<h2>Hitos</h2>",
+            "<p data-task=\"0\">☐ Enfoque decidido y materiales reunidos</p>",
+            "<p data-task=\"0\">☐ Primera versión completa funcionando</p>",
+            "<p data-task=\"0\">☐ Revisión hecha con la lista de criterios</p>",
+            "<p data-task=\"0\">☐ Entrega preparada y copia guardada</p>",
+            "<h2>Riesgos y plan B</h2>",
+            "<table><tr><td>Riesgo</td><td>Impacto</td><td>Cómo lo evito o lo resuelvo</td></tr>",
+            "<tr><td>Quedarme sin tiempo</td><td>Alto</td><td>Versión mínima lista antes de añadir extras</td></tr>",
+            "<tr><td></td><td></td><td></td></tr></table>",
+            "<h2>Recursos</h2>",
+            "<p>• Materiales, programas y enlaces que vas a usar.</p>",
+            "<p>• Personas a las que puedes pedir ayuda.</p>",
+            "<h2>Criterios de éxito</h2>",
+            "<p data-task=\"0\">☐ Cumple el objetivo descrito arriba</p>",
+            "<p data-task=\"0\">☐ Se entiende sin que yo lo explique</p>",
+            "<p data-task=\"0\">☐ Está entregado en fecha y formato pedidos</p>",
+            "<h2>Próximos pasos</h2>",
+            "<p>1. La siguiente acción concreta, hoy mismo.</p>",
+            "<p>2. La que viene después.</p>"
+        ),
     ),
     (
         "Reunión",
-        "<h1>Acta de reunión</h1><p>Fecha · Participantes</p><h2>Temas tratados</h2><p>Primer punto</p><h2>Acuerdos</h2><p>Decisión, responsable y fecha de entrega.</p>",
+        "Orden del día, acuerdos y tareas",
+        concat!(
+            "<h1>Acta de reunión</h1>",
+            "<table><tr><td>Fecha</td><td>Hora</td><td>Lugar o enlace</td><td>Convoca</td></tr>",
+            "<tr><td></td><td></td><td></td><td></td></tr></table>",
+            "<h2>Participantes</h2>",
+            "<table><tr><td>Nombre</td><td>Rol</td><td>Asiste</td></tr>",
+            "<tr><td></td><td></td><td>Sí</td></tr>",
+            "<tr><td></td><td></td><td>Sí</td></tr>",
+            "<tr><td></td><td></td><td></td></tr></table>",
+            "<h2>Objetivo de la reunión</h2>",
+            "<p>Qué hay que decidir o dejar claro al salir. Si no hay objetivo, quizá baste un mensaje.</p>",
+            "<h2>Orden del día</h2>",
+            "<p>1. Primer punto, con su tiempo estimado.</p>",
+            "<p>2. Segundo punto.</p>",
+            "<p>3. Ruegos y preguntas.</p>",
+            "<h2>Temas tratados</h2>",
+            "<h3>Punto 1</h3><p>Lo que se ha dicho, las opciones valoradas y lo que queda pendiente de saber.</p>",
+            "<h3>Punto 2</h3><p>Resumen breve, sin copiar la conversación entera.</p>",
+            "<h2>Acuerdos</h2>",
+            "<table><tr><td>Acuerdo</td><td>Responsable</td><td>Fecha límite</td><td>Estado</td></tr>",
+            "<tr><td></td><td></td><td></td><td>Pendiente</td></tr>",
+            "<tr><td></td><td></td><td></td><td>Pendiente</td></tr></table>",
+            "<h2>Tareas</h2>",
+            "<p data-task=\"0\">☐ Primera tarea, con responsable y fecha</p>",
+            "<p data-task=\"0\">☐ Enviar el acta a los participantes</p>",
+            "<h2>Próxima reunión</h2>",
+            "<p>Fecha, hora y qué hay que traer preparado.</p>"
+        ),
     ),
 ];
 
@@ -470,7 +567,11 @@ impl Library {
         match action {
             Some(Action::Import) => self.import(db)?,
             Some(Action::New(i)) => {
-                let (name, html) = TEMPLATES[i];
+                let (name, _, html) = TEMPLATES[i];
+                // Se guarda ya como documento nativo: si no, la tabla de la
+                // plantilla se trataría como HTML complejo y al editarla se
+                // crearía una copia en vez de editar este documento.
+                let html = Editor::new(html).html();
                 self.create(
                     db,
                     if i == 0 {
@@ -478,7 +579,7 @@ impl Library {
                     } else {
                         name
                     },
-                    html,
+                    &html,
                 )?;
             }
             Some(Action::Read(id)) => {
@@ -694,20 +795,60 @@ fn card(ui: &mut Ui, i: usize, w: f32) -> bool {
             );
         }
     }
+    let label_color = if response.hovered() {
+        Color32::WHITE
+    } else {
+        look::ink()
+    };
     p.text(
-        pos2(r.center().x, r.bottom() - 18.),
+        pos2(r.center().x, r.bottom() - 24.),
         egui::Align2::CENTER_CENTER,
         TEMPLATES[i].0,
         egui::FontId::proportional(15.),
+        label_color,
+    );
+    p.text(
+        pos2(r.center().x, r.bottom() - 9.),
+        egui::Align2::CENTER_CENTER,
+        TEMPLATES[i].1,
+        egui::FontId::proportional(10.5),
         if response.hovered() {
             Color32::WHITE
         } else {
-            look::ink()
+            look::muted()
         },
     );
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Crear desde la plantilla {}", TEMPLATES[i].0))
         .clicked()
+}
+
+#[test]
+fn plantillas_con_estructura() {
+    for (name, description, html) in &TEMPLATES[1..] {
+        assert!(!description.is_empty(), "{name}");
+        let doc = Editor::new(html);
+        let text = doc.text();
+        // Cada plantilla trae secciones, una tabla y tareas marcables.
+        assert!(text.matches('\n').count() >= 15, "{name}: {text}");
+        assert!(html.contains("<table>"), "{name}");
+        assert!(html.contains("data-task"), "{name}");
+        assert!(doc.html().contains("<table>"), "{name}");
+        assert!(doc.safe_html().contains("data-task"), "{name}");
+    }
+    let apuntes = Editor::new(TEMPLATES[1].2).text();
+    for section in ["Objetivos", "Conceptos clave", "Resumen", "Para repasar"] {
+        assert!(apuntes.contains(section), "{section}");
+    }
+    let proyecto = Editor::new(TEMPLATES[2].2).text();
+    for section in ["Alcance", "Plan de trabajo", "Riesgos", "Criterios de éxito"] {
+        assert!(proyecto.contains(section), "{section}");
+    }
+    let reunion = Editor::new(TEMPLATES[3].2).text();
+    for section in ["Orden del día", "Acuerdos", "Próxima reunión"] {
+        assert!(reunion.contains(section), "{section}");
+    }
 }
 
 #[test]

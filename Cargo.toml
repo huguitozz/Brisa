@@ -25,6 +25,7 @@ zip={version="0.6.6",default-features=false,features=["deflate"]}
 roxmltree="0.20"
 html-escape="0.2"
 tempfile="3"
+spellbook="0.4"
 
 [profile.release]
 opt-level=1

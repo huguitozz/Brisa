@@ -345,6 +345,13 @@ fn pack(source: &str) -> Result<String> {
             }
             continue;
         }
+        if tag == "hr" && raw.contains("page-break") {
+            if !p.ignore {
+                finish(&mut out, &mut open);
+                out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+            }
+            continue;
+        }
         if matches!(
             tag,
             "img"

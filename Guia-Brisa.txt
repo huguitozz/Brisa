@@ -53,13 +53,21 @@ Brisa conserva las versiones HTML y de texto al recibir o importar mensajes. Cam
 
 Si instalaste una versión anterior, conecta la cuenta, abre un mensaje y pulsa «Recuperar formato original». Brisa solo añade el HTML si encuentra una coincidencia inequívoca en INBOX. Si el original ya no está disponible o solo incluía texto, se conserva la vista de texto.
 
+Buscar en el correo
+-------------------
+Escribe en el buscador de la cabecera y ajusta la barra de filtros de la lista: buscar en esta vista o en todas las carpetas (la papelera solo se busca desde ella), limitar el texto a remitente, asunto, cuerpo o adjuntos, filtrar por fecha, destacados o mensajes con adjuntos, y ordenar por fecha, remitente o asunto. La búsqueda no distingue acentos y admite frases entre comillas y operadores: de:, para:, asunto:, etiqueta:, con:adjunto, sin:leer, es:destacado, despues:AAAA-MM-DD y antes:AAAA-MM-DD. «Limpiar filtros» quita los filtros y conserva el texto buscado. La selección de mensajes se mantiene aunque cambies los filtros.
+
 Configuración
 -------------
 Pulsa «Configuración» en la cabecera. Desde ese apartado puedes cambiar entre modo claro y oscuro, consultar la cuenta activa y añadir o conectar otro correo, ver la ruta de la base local, crear una copia de seguridad y consultar cómo funciona el editor. La configuración de apariencia se conserva entre sesiones.
 
 Documentos
 ----------
-Pulsa en la fila de un documento para abrirlo. Selecciona texto para cambiar el estilo o sitúa el cursor para escribir con el formato elegido. Usa Insertar para añadir bloques de texto, tablas, imágenes PNG/JPEG y listas de tareas. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas. Para quitar la última fila o columna de una tabla, vacíala primero. Los márgenes ajustan la vista.
+Pulsa en la fila de un documento para abrirlo. Selecciona texto para cambiar el estilo o sitúa el cursor para escribir con el formato elegido. Usa Insertar para añadir bloques de texto, tablas, imágenes PNG/JPEG, listas de tareas y saltos de página. Pulsa Intro en una tarea para añadir otra. Mueve los elementos con las flechas. Para quitar la última fila o columna de una tabla, vacíala primero. Los márgenes ajustan la vista.
+
+El documento se muestra en páginas A4 separadas, numeradas al pie, y el texto fluye de una hoja a la siguiente como al exportar. «Salto de página» empieza una hoja nueva y se respeta en PDF y DOCX. El zoom cambia el tamaño de la hoja en pantalla y el contador muestra palabras, caracteres, páginas y tiempo estimado de lectura. Las plantillas Apuntes, Proyecto y Reunión incluyen secciones, tablas y tareas listas para rellenar.
+
+El corrector ortográfico funciona sin conexión y subraya en rojo las palabras no reconocidas. Pulsa «Corrector» para abrir su panel: allí pones el idioma del documento (español, English, català, euskara, français o Deutsch), lo apagas si no lo quieres, corriges con las sugerencias —se aplican a todas las apariciones de la palabra— o ignoras palabras concretas en ese documento. El idioma y las palabras ignoradas se guardan con el documento.
 
 También puedes arrastrar archivos PNG o JPEG desde el explorador y soltarlos sobre el editor. Para colocar una imagen, arrástrala con el ratón; «Restablecer posición» la devuelve a su sitio. La posición se guarda y se conserva al exportar.
 

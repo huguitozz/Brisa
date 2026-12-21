@@ -516,7 +516,10 @@ pub fn rich(html: &str) -> Result<Vec<u8>> {
     );
     let xml = format!(
         "<root>{}</root>",
-        html.replace("<br>", "<br/>").replace("&nbsp;", "&#160;")
+        html.replace("<br>", "<br/>")
+            .replace("<hr>", "<hr/>")
+            .replace("page-break-after: always;\">", "page-break-after: always;\"/>")
+            .replace("&nbsp;", "&#160;")
     );
     let doc = roxmltree::Document::parse_with_options(
         &xml,
@@ -536,6 +539,11 @@ pub fn rich(html: &str) -> Result<Vec<u8>> {
         match n.tag_name().name() {
             "img" => book.picture(n)?,
             "table" => book.table(n)?,
+            "hr" if n.attribute("style").is_some_and(|s| s.contains("page-break")) => {
+                book.pages.push(std::mem::take(&mut book.page));
+                book.y = TOP;
+                ensure!(book.pages.len() < 5000, "El PDF supera las 5000 páginas.");
+            }
             "hr" => {
                 let y = book.space(12.)?;
                 writeln!(book.page.stream, ".7 G 60 {y:.2} m 535 {y:.2} l S")?;
@@ -552,6 +560,14 @@ fn exportacion_paginada() -> Result<()> {
     assert!(pdf.windows(8).any(|s| s == b"/Count 2"));
     let sample = b"Espa\xf1a \\(s\xed\\) \\\\ 5 \x80";
     assert!(pdf.windows(sample.len()).any(|s| s == sample));
+    Ok(())
+}
+#[test]
+fn salto_de_pagina_en_pdf() -> Result<()> {
+    let pdf = rich(
+        "<p>Primera</p><hr style=\"page-break-after: always;\"><p>Segunda</p>",
+    )?;
+    assert!(pdf.windows(8).any(|s| s == b"/Count 2"));
     Ok(())
 }
 #[test]

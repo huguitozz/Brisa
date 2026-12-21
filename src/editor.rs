@@ -7,6 +7,8 @@ use eframe::egui::{
 use regex::Regex;
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
+    hash::{Hash, Hasher},
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -511,13 +513,20 @@ fn align_lines(galley: &mut std::sync::Arc<egui::Galley>, align: Alignment) {
     }
 }
 
-fn layout(text: &str, styles: &[Style], width: f32, bold: bool, align: Alignment) -> LayoutJob {
+fn layout(
+    text: &str,
+    styles: &[Style],
+    width: f32,
+    bold: bool,
+    align: Alignment,
+    bad: &[Range<usize>],
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = width;
     job.justify = align == Alignment::Justify;
     let mut start = 0;
     let mut prev = styles.first().copied().unwrap_or_default();
-    let mut append = |s: &str, p: Style| {
+    let mut append = |s: &str, p: Style, misspelled: bool| {
         let size = p.size as f32;
         let family = p.family(bold);
         let scale = if p.has(SUB | SUP) { 0.75 } else { 1. };
@@ -542,7 +551,13 @@ fn layout(text: &str, styles: &[Style], width: f32, bold: bool, align: Alignment
                 color: display,
                 line_height: Some(size * p.spacing as f32 / 100.),
                 italics: p.has(I),
-                underline: if p.has(U) { line } else { egui::Stroke::NONE },
+                underline: if misspelled {
+                    egui::Stroke::new(1.6_f32, Color32::from_rgb(205, 45, 45))
+                } else if p.has(U) {
+                    line
+                } else {
+                    egui::Stroke::NONE
+                },
                 strikethrough: if p.has(S) { line } else { egui::Stroke::NONE },
                 background: if p.has(MARK) {
                     Color32::from_rgb(255, 239, 153)
@@ -553,14 +568,23 @@ fn layout(text: &str, styles: &[Style], width: f32, bold: bool, align: Alignment
             },
         );
     };
-    for ((idx, _), &style) in text.char_indices().zip(styles) {
-        if style != prev {
-            append(&text[start..idx], prev);
+    let mut bad_iter = bad.iter().peekable();
+    let mut prev_bad = false;
+    for (char_idx, ((idx, _), &style)) in text.char_indices().zip(styles).enumerate() {
+        while bad_iter.peek().is_some_and(|range| char_idx >= range.end) {
+            bad_iter.next();
+        }
+        let misspelled = bad_iter
+            .peek()
+            .is_some_and(|range| range.contains(&char_idx));
+        if style != prev || misspelled != prev_bad {
+            append(&text[start..idx], prev, prev_bad);
             start = idx;
-            prev = style
+            prev = style;
+            prev_bad = misspelled;
         }
     }
-    append(&text[start..], prev);
+    append(&text[start..], prev, prev_bad);
     job
 }
 
@@ -586,6 +610,8 @@ pub struct Editor {
     redo: Vec<Page>,
     id: egui::Id,
     warning: bool,
+    spell_cache: Option<(u64, crate::spell::Lang, Vec<(Range<usize>, String)>)>,
+    height_cache: Option<(u64, u32, f32)>,
 }
 impl Editor {
     pub fn new(html: &str) -> Self {
@@ -600,6 +626,8 @@ impl Editor {
             redo: vec![],
             id: egui::Id::new(("editor", NEXT.fetch_add(1, Ordering::Relaxed))),
             warning,
+            spell_cache: None,
+            height_cache: None,
         }
     }
     pub fn text(&self) -> String {
@@ -617,21 +645,132 @@ impl Editor {
     }
     /// Divide el texto al final de la selección sin perder marcas de formato.
     pub fn split(&mut self) -> Option<Self> {
-        let at = self.page.sel.end;
-        if at >= self.page.styles.len() {
+        self.split_at(self.page.sel.end)
+    }
+    /// Divide el texto en el carácter `at`, conservando formato y selección
+    /// (la parte de la selección que cae en la cola pasa a la cola).
+    pub fn split_at(&mut self, at: usize) -> Option<Self> {
+        if at == 0 || at >= self.page.styles.len() {
             return None;
         }
         let byte = self.page.text.char_indices().nth(at)?.0;
+        let sel = self.page.sel.clone();
         let mut tail = Self::new("");
         tail.page.styles = self.page.styles.split_off(at);
         tail.page.text = self.page.text.split_off(byte);
         tail.page.align = self.page.align;
         tail.page.modified = true;
+        tail.page.sel = sel.start.saturating_sub(at)..sel.end.saturating_sub(at);
         tail.page.refresh();
+        self.page.sel = sel.start.min(at)..sel.end.min(at);
+        self.page.refresh();
         self.page.modified = true;
+        self.spell_cache = None;
         self.undo.clear();
         self.redo.clear();
         Some(tail)
+    }
+    pub fn char_count(&self) -> usize {
+        self.page.styles.len()
+    }
+    pub fn selection(&self) -> Range<usize> {
+        self.page.sel.clone()
+    }
+    /// Pone el foco y el cursor donde marca la selección guardada.
+    pub fn focus_at(&self, ui: &egui::Ui) {
+        let mut state = TextEdit::load_state(ui.ctx(), self.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(self.page.sel.start),
+            CCursor::new(self.page.sel.end),
+        )));
+        state.store(ui.ctx(), self.id);
+        ui.memory_mut(|m| m.request_focus(self.id));
+    }
+    /// Alto que ocuparía el bloque a ese ancho, para paginar sin dibujarlo.
+    /// Con caché: paginar pregunta en cada frame y maquetar es lo caro.
+    pub fn height(&mut self, ui: &egui::Ui, width: f32) -> f32 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.page.text.hash(&mut hasher);
+        for style in &self.page.styles {
+            (style.flags, style.face, style.heading, style.spacing, style.size).hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if let Some((cached, cached_width, height)) = self.height_cache {
+            if cached == key && cached_width == width.to_bits() {
+                return height;
+            }
+        }
+        let has_bold = ui.fonts(|f| f.families().contains(&egui::FontFamily::Name("Bold".into())));
+        let galley = ui.fonts(|f| {
+            f.layout_job(layout(
+                &self.page.text,
+                &self.page.styles,
+                width,
+                has_bold,
+                self.page.align,
+                &[],
+            ))
+        });
+        let height = galley.size().y.max(26.);
+        self.height_cache = Some((key, width.to_bits(), height));
+        height
+    }
+    /// Palabras mal escritas del bloque, con caché por texto e idioma.
+    pub fn misspellings(
+        &mut self,
+        lang: crate::spell::Lang,
+        ignored: &BTreeSet<String>,
+    ) -> &[(Range<usize>, String)] {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.page.text.hash(&mut hasher);
+        for word in ignored {
+            word.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        let stale = self
+            .spell_cache
+            .as_ref()
+            .is_none_or(|(cached, cached_lang, _)| *cached != key || *cached_lang != lang);
+        if stale {
+            let found = crate::spell::misspellings(&self.page.text, lang, ignored);
+            self.spell_cache = Some((key, lang, found));
+        }
+        &self.spell_cache.as_ref().unwrap().2
+    }
+    /// Sustituye todas las apariciones exactas de una palabra, conservando
+    /// el formato de la primera letra de cada aparición.
+    pub fn replace_all(&mut self, word: &str, replacement: &str) -> usize {
+        let ranges: Vec<Range<usize>> = crate::spell::words(&self.page.text)
+            .into_iter()
+            .filter(|(_, found)| *found == word)
+            .map(|(range, _)| range)
+            .collect();
+        if ranges.is_empty() {
+            return 0;
+        }
+        let mut chars: Vec<char> = self.page.text.chars().collect();
+        for range in ranges.iter().rev() {
+            let style = self
+                .page
+                .styles
+                .get(range.start)
+                .copied()
+                .unwrap_or_default();
+            chars.splice(range.clone(), replacement.chars());
+            self.page.styles.splice(
+                range.clone(),
+                std::iter::repeat_n(style, replacement.chars().count()),
+            );
+        }
+        self.page.text = chars.into_iter().collect();
+        self.page.sel = self.page.sel.start.min(self.page.styles.len())
+            ..self.page.sel.end.min(self.page.styles.len());
+        self.page.refresh();
+        self.page.modified = true;
+        self.spell_cache = None;
+        self.undo.clear();
+        self.redo.clear();
+        ranges.len()
     }
     pub fn focused(&self, ui: &egui::Ui) -> bool {
         ui.memory(|m| m.has_focus(self.id))
@@ -978,12 +1117,25 @@ impl Editor {
         }
         changed
     }
-    pub fn body(&mut self, ui: &mut egui::Ui, rows: usize) -> bool {
+    pub fn body(
+        &mut self,
+        ui: &mut egui::Ui,
+        rows: usize,
+        spell: Option<(crate::spell::Lang, &BTreeSet<String>)>,
+    ) -> bool {
         let mut changed = false;
         let has_bold = ui.fonts(|f| {
             f.families()
                 .contains(&egui::FontFamily::Name("Bold".into()))
         });
+        let bad: Vec<Range<usize>> = match spell {
+            Some((lang, ignored)) => self
+                .misspellings(lang, ignored)
+                .iter()
+                .map(|(range, _)| range.clone())
+                .collect(),
+            None => Vec::new(),
+        };
         let p = &mut self.page;
         let marks = RefCell::new(std::mem::take(&mut p.styles));
         let mut buf = Buffer {
@@ -994,7 +1146,7 @@ impl Editor {
         };
         let mut layouter = |ui: &egui::Ui, s: &str, w: f32| {
             let mut galley =
-                ui.fonts(|f| f.layout_job(layout(s, &marks.borrow(), w, has_bold, p.align)));
+                ui.fonts(|f| f.layout_job(layout(s, &marks.borrow(), w, has_bold, p.align, &bad)));
             align_lines(&mut galley, p.align);
             galley
         };
@@ -1103,7 +1255,7 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             let p = Page::parse("<p>Hola</p><p>Una segunda línea</p>");
             let mut g = ctx
-                .fonts(|f| f.layout_job(layout(&p.text, &p.styles, 500., false, Alignment::Right)));
+                .fonts(|f| f.layout_job(layout(&p.text, &p.styles, 500., false, Alignment::Right, &[])));
             align_lines(&mut g, Alignment::Right);
             assert_eq!(g.rows.len(), 2);
             assert!((g.rows[0].rect.right() - g.rows[1].rect.right()).abs() < 0.01);
@@ -1125,7 +1277,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.memory_mut(|m| m.request_focus(e.id));
                         changed |= e.controls(ui);
-                        changed |= e.body(ui, 10);
+                        changed |= e.body(ui, 10, None);
                     });
                 },
             );
