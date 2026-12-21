@@ -733,13 +733,30 @@ fn process_operation(
     Ok(())
 }
 
+// Solo resolver automáticamente movimientos locales o ya reflejados en destino.
+fn settle_moves(db:&Connection,me:&str)->Result<usize>{
+    let tx=db.unchecked_transaction()?;
+    let n=tx.execute(r#"DELETE FROM mail_outbox AS o WHERE owner=? AND action='move'
+        AND state IN ('error','pending') AND json_valid(payload)
+        AND (json_extract(payload,'$.remote_uid') IS NULL OR coalesce(json_extract(payload,'$.remote_folder'),'')='')
+        AND EXISTS(SELECT 1 FROM messages m WHERE m.owner=o.owner AND m.id=o.message_id AND
+          ((m.label='Importado' AND m.remote_uid IS NULL AND coalesce(m.remote_folder,'')='')
+          OR (m.remote_uid IS NOT NULL AND EXISTS(SELECT 1 FROM mail_folders f WHERE f.owner=m.owner
+              AND f.remote_name=m.remote_folder AND f.uidvalidity=m.remote_uidvalidity AND f.local_folder=json_extract(o.payload,'$.target')))))"#,[me])?;
+    tx.commit()?;
+    Ok(n)
+}
+
 fn process_outbox(
     session: &mut Session,
     db: &Connection,
     me: &str,
     capabilities: &(bool, bool),
     report: &mut Value,
+    before_download: bool,
 ) -> Result<()> {
+    let settled=settle_moves(db,me)?;
+    report["changed"]=json!(report["changed"].as_u64().unwrap_or_default()+settled as u64);
     let now = chrono::Utc::now().to_rfc3339();
     let operations = {
         let mut stmt = db.prepare(
@@ -759,9 +776,27 @@ fn process_outbox(
     for (id, message_id, action, payload, attempts) in operations {
         let original=payload.clone();
         let mut payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
-        if matches!(action.as_str(),"flags"|"move"|"label"|"delete") && payload_uid(&payload).is_err() {
+        if matches!(action.as_str(),"flags"|"move"|"label"|"delete") && (payload_uid(&payload).is_err() || payload["remote_folder"].as_str().unwrap_or_default().is_empty()) {
+            if before_download && action=="move" { continue; }
             if let Some(mid)=message_id {
                 if let Ok((folder,uid,validity))=db.query_row("SELECT remote_folder,remote_uid,remote_uidvalidity FROM messages WHERE owner=? AND id=?",params![me,mid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?))) {
+                    payload["remote_folder"]=json!(folder);
+                    payload["remote_uid"]=json!(uid);
+                    payload["remote_uidvalidity"]=json!(validity);
+                }
+            }
+        }
+        if action=="move" && payload_uid(&payload).is_err() {
+            if let Some(mid)=message_id {
+                // Solo usar una copia unívoca de la carpeta de origen y la misma cuenta.
+                let found=db.query_row(r#"SELECT r.remote_folder,r.remote_uid,r.remote_uidvalidity
+                    FROM messages m JOIN messages r ON r.owner=m.owner AND r.id<>m.id
+                    AND r.remote_folder=m.remote_folder AND r.remote_uid IS NOT NULL
+                    AND r.message_id=m.message_id AND m.message_id<>'' AND r.sender=m.sender
+                    AND r.subject=m.subject AND r.date=m.date AND r.body=m.body
+                    WHERE m.id=? AND m.owner=? AND m.remote_folder<>'' GROUP BY m.id HAVING count(*)=1"#,
+                    params![mid,me],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?)));
+                if let Ok((folder,uid,validity))=found {
                     payload["remote_folder"]=json!(folder);
                     payload["remote_uid"]=json!(uid);
                     payload["remote_uidvalidity"]=json!(validity);
@@ -807,8 +842,9 @@ fn download(db: &Connection, me: &str) -> Result<Value> {
         "count":0,"skipped":0,"changed":0,"notifications":[],"errors":[]
     });
     let folders = discover_folders(&mut session, db, me)?;
+    // Antes de la descarga aplazar los movimientos sin origen hasta conocer los UID.
     // Primero se suben los cambios locales; después se reconcilia el servidor.
-    process_outbox(&mut session, db, me, &capabilities, &mut report)?;
+    process_outbox(&mut session, db, me, &capabilities, &mut report,true)?;
     for folder in &folders {
         if let Err(error) = sync_folder(&mut session, db, me, folder, &mut report) {
             if let Some(errors) = report["errors"].as_array_mut() {
@@ -816,9 +852,10 @@ fn download(db: &Connection, me: &str) -> Result<Value> {
             }
         }
     }
+    // Volver a intentar con las correspondencias obtenidas durante esta pasada.
     // Las reglas pueden haber generado movimientos durante la descarga.
     db.execute("UPDATE mail_outbox SET next_try='' WHERE owner=? AND state='error' AND action IN ('flags','move','label') AND json_valid(payload) AND json_extract(payload,'$.remote_uid') IS NULL AND EXISTS(SELECT 1 FROM messages m WHERE m.owner=? AND m.id=mail_outbox.message_id AND m.remote_uid IS NOT NULL)",params![me,me])?;
-    process_outbox(&mut session, db, me, &capabilities, &mut report)?;
+    process_outbox(&mut session, db, me, &capabilities, &mut report,false)?;
     let _ = session.logout();
     Ok(report)
 }
@@ -1045,5 +1082,26 @@ fn recover_only_matching_message() -> Result<()> {
         })?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn pending_moves_are_scoped_and_cancellable() -> Result<()> {
+    let db=Connection::open_in_memory()?;
+    crate::mail::init(&db)?;
+    db.execute_batch("INSERT INTO messages(id,owner,subject,label,remote_folder,remote_uid,remote_uidvalidity) VALUES
+        (1,'a','Uno','','Trash',8,3),(2,'a','Dos','Importado','',NULL,NULL),(3,'a','Tres','','',NULL,NULL),(4,'b','Cuatro','Importado','',NULL,NULL);
+        INSERT INTO mail_folders(owner,remote_name,local_folder,uidvalidity) VALUES('a','Trash','trash',3);")?;
+    for mid in 1..=4 {
+        crate::mail::enqueue(&db,if mid==4 {"b"}else{"a"},Some(mid),"move",json!({"target":"trash"}))?;
+    }
+    assert_eq!(settle_moves(&db,"a")?,2);
+    assert_eq!(settle_moves(&db,"a")?,0);
+    db.execute("UPDATE mail_outbox SET state='error' WHERE message_id=3",[])?;
+    let item=db.query_row("SELECT id,owner,payload,updated FROM mail_outbox WHERE message_id=3",[],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"owner":r.get::<_,String>(1)?,"payload":r.get::<_,String>(2)?,"updated":r.get::<_,String>(3)?})))?;
+    crate::mail::cancel_move(&db,&item)?;
+    assert!(crate::mail::cancel_move(&db,&item).is_err());
+    assert_eq!(db.query_row("SELECT count(*) FROM messages",[],|r|r.get::<_,i64>(0))?,4);
+    assert_eq!(db.query_row("SELECT owner FROM mail_outbox",[],|r|r.get::<_,String>(0))?,"b");
     Ok(())
 }

@@ -1677,6 +1677,9 @@ fn list(db: &Connection, me: &str) -> Result<Value> {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let stuck_move=db.query_row(
+        "SELECT o.id,o.owner,o.payload,o.updated,coalesce(m.subject,'Correo ya ausente del equipo') FROM mail_outbox o LEFT JOIN messages m ON m.id=o.message_id AND m.owner=o.owner WHERE o.state='error' AND o.action='move' AND (? OR o.owner=?) AND json_valid(o.payload) AND (coalesce(json_extract(o.payload,'$.remote_folder'),'')='' OR json_extract(o.payload,'$.remote_uid') IS NULL) ORDER BY o.id LIMIT 1",
+        params![unified,me],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"owner":r.get::<_,String>(1)?,"payload":r.get::<_,String>(2)?,"updated":r.get::<_,String>(3)?,"subject":r.get::<_,String>(4)?}))).unwrap_or(Value::Null);
     let last_failure:String=db.query_row("SELECT action || ' · ' || last_error FROM mail_outbox WHERE state='error' AND (? OR owner=?) ORDER BY updated DESC LIMIT 1",params![me=="*",me],|r|r.get(0)).unwrap_or_default();
     let outbox_pending: i64 = db.query_row(
         "SELECT count(*) FROM mail_outbox WHERE state IN ('pending','error') AND (? OR owner=?)",
@@ -1697,8 +1700,15 @@ fn list(db: &Connection, me: &str) -> Result<Value> {
         "accounts":accounts,"account_details":account_rows,"messages":msgs,
         "folders":folders,"contacts":contacts,"rules":rules,"templates":templates,
         "trusted":trusted,"saved_searches":saved,"settings":settings,
-        "last_failure":last_failure,"outbox_pending":outbox_pending,"unread_total":unread_total
+        "stuck_move":stuck_move,"last_failure":last_failure,"outbox_pending":outbox_pending,"unread_total":unread_total
     }))
+}
+
+pub fn cancel_move(db:&Connection, item:&Value)->Result<()> {
+    let n=db.execute("DELETE FROM mail_outbox WHERE id=? AND owner=? AND action='move' AND state='error' AND payload=? AND updated=?",
+        params![item["id"].as_i64(),item["owner"].as_str(),item["payload"].as_str(),item["updated"].as_str()])?;
+    ensure!(n==1,"El movimiento ha cambiado. Vuelve a comprobarlo.");
+    Ok(())
 }
 
 fn update(db: &Connection, me: &str, obj: &Value) -> Result<Value> {

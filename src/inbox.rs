@@ -52,13 +52,14 @@ fn stamp(v: &Value, full: bool) -> String {
     .to_string()
 }
 fn action(ui: &mut Ui, title: &str, width: f32) -> bool {
-    ui.add_sized(
+    let response=ui.add_sized(
         [width, 36.],
         Button::new(Text::new(title).color(Color::WHITE).strong().size(15.))
             .fill(BLUE)
-            .corner_radius(9),
-    )
-    .clicked()
+            .corner_radius(18),
+    );
+    look::glint(ui,&response);
+    response.clicked()
 }
 fn tag_color(label: &str) -> Color {
     match label {
@@ -799,7 +800,7 @@ impl Draft {
 enum Command {
     #[default]
     None,
-    Reload,
+    CancelMove(Value),
     Import,
     Sync,
     Account(String),
@@ -856,6 +857,7 @@ pub struct Inbox {
     new_label: String,
     mime: Option<Option<String>>,
     plain: bool,
+    review_move: Option<Value>,
     attempted_html: Option<i64>,
     recovery: Option<(i64, std::sync::mpsc::Receiver<Option<bool>>)>,
     settings_open: bool,
@@ -900,7 +902,10 @@ impl Inbox {
         let post = |path: &str, obj: Value| crate::api(db, path, Some(obj));
         match cmd {
             Command::None => return Ok(()),
-            Command::Reload => {}
+            Command::CancelMove(item) => {
+                crate::mail::cancel_move(db,&item)?;
+                *notice="Reintento cancelado. No se ha borrado ningún correo.".into();
+            }
             Command::Compose => {
                 if let Some(data) = self.data.clone() {
                     self.draft = Some(Draft::new(&data));
@@ -1239,17 +1244,27 @@ impl Inbox {
             });
         }
         if data["outbox_pending"].as_i64().unwrap_or_default() > 0 {
-            ui.label(
-                Text::new(format!(
-                    "{} cambios pendientes de subir",
-                    data["outbox_pending"]
-                ))
-                .small()
-                .color(look::muted()),
-            );
+            let n=data["outbox_pending"].as_i64().unwrap_or_default();
+            ui.small(if n==1 {"1 cambio pendiente".to_owned()} else {format!("{n} cambios pendientes")});
         }
-        if !s(&data["last_failure"]).is_empty() {
+        if !data["stuck_move"].is_null() {
+            if ui.button("Revisar movimiento").clicked(){self.review_move=Some(data["stuck_move"].clone());}
+        } else if !s(&data["last_failure"]).is_empty() {
             ui.small(s(&data["last_failure"]));
+        }
+        if let Some(item)=self.review_move.clone() {
+            let mut open=true;
+            egui::Window::new("Movimiento pendiente").open(&mut open).collapsible(false).default_width(400.).show(ui.ctx(),|ui|{
+                ui.strong(s(&item["subject"]));
+                ui.label(s(&item["owner"]));
+                ui.label("Brisa no ha podido identificar con seguridad el mensaje en el servidor.");
+                ui.label("Si cancelas el reintento, Brisa dejará de intentar moverlo. No se eliminará ningún correo. La carpeta del servidor puede ser distinta de la local.");
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("Reintentar").clicked(){*cmd=Command::Sync;self.review_move=None;}
+                    if ui.button("Cancelar este reintento").clicked(){*cmd=Command::CancelMove(item.clone());self.review_move=None;}
+                });
+            });
+            if !open {self.review_move=None;}
         }
         if ui.button("+ Añadir correo").clicked() {
             self.setup_request = Some(String::new());
@@ -2709,10 +2724,10 @@ impl Inbox {
         ui.visuals_mut().override_text_color = Some(look::ink());
         ui.spacing_mut().button_padding = egui::vec2(9., 6.);
         egui::SidePanel::left("carpetas")
-            .exact_width(195.)
+            .exact_width(218.)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(look::bg()).inner_margin(12))
+            .frame(look::glass(false).inner_margin(12).outer_margin(egui::Margin{right:10,..Default::default()}))
             .show_inside(ui, |ui| {
                 ui.add_enabled_ui(self.draft.is_none(), |ui| {
                     ScrollArea::vertical()
@@ -2722,10 +2737,7 @@ impl Inbox {
             });
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::new()
-                    .fill(look::panel())
-                    .inner_margin(18)
-                    .corner_radius(14),
+                look::glass(true).inner_margin(18),
             )
             .show_inside(ui, |ui| {
                 crate::transition(
@@ -2809,7 +2821,7 @@ fn side_entry(
     if amount > 0. {
         p.rect_filled(
             r,
-            8.,
+            16.,
             crate::mix(
                 look::bg()..=if selected {
                     look::soft()
@@ -2820,6 +2832,7 @@ fn side_entry(
             ),
         );
     }
+    if selected {look::glint(ui,&response);}
     if let Some((kind, count)) = folder {
         look::folder(
             &p,

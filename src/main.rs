@@ -165,17 +165,17 @@ impl Brisa {
                 let active = docs == self.is_docs;
                 let progress =
                     ui.ctx()
-                        .animate_bool_with_time(egui::Id::new(("tab", name)), active, 0.19);
+                        .animate_bool_with_time(egui::Id::new(("tab", docs)), active, 0.19);
                 let b = egui::Button::new(
                     RichText::new(name)
                         .color(crate::mix(look::ink()..=C::WHITE, progress))
                         .size(15.),
                 )
                 .fill(crate::mix(look::bg()..=BLUE, progress))
-                .corner_radius(10);
-                if ui
-                    .add_sized([if docs { 120. } else { 90. }, 36.], b)
-                    .clicked()
+                .corner_radius(18);
+                let tab=ui.add_sized([if docs { 120. } else { 118. }, 36.], b);
+                look::glint(ui,&tab);
+                if tab.clicked()
                     && !active
                 {
                     match self.docs.flush(&self.db) {
@@ -189,7 +189,7 @@ impl Brisa {
                 }
             }
             ui.add_space(8.);
-            let width = (ui.available_width() - 330.).clamp(110., 550.);
+            let width = (ui.available_width() - 228.).clamp(90., 550.);
             let hint = if self.is_docs {
                 general::tr(&self.language, "search_docs")
             } else {
@@ -214,7 +214,7 @@ impl Brisa {
                 if ui
                     .add_sized(
                         [128., 36.],
-                        egui::Button::new(general::tr(&self.language, "settings")).corner_radius(10),
+                        egui::Button::new(general::tr(&self.language, "settings")).corner_radius(18),
                     )
                     .on_hover_text("Apariencia, cuenta, datos y editor")
                     .clicked()
@@ -811,15 +811,21 @@ impl eframe::App for Brisa {
                 }
             }
         }
+        look::backdrop(ctx);
         egui::TopBottomPanel::top("cabecera")
             .exact_height(66.)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(look::bg())
-                    .inner_margin(egui::Margin::symmetric(18, 0)),
+                    .fill(if look::contrast(){look::bg()}else{C::TRANSPARENT})
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
-            .show(ctx, |ui| self.header(ui));
+            .show(ctx, |ui| {
+                look::glass(false).inner_margin(egui::Margin::symmetric(12,0)).show(ui,|ui|{
+                    ui.set_height(52.);
+                    self.header(ui)
+                });
+            });
         self.settings(ctx);
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("mensajes")
@@ -836,7 +842,7 @@ impl eframe::App for Brisa {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(look::bg())
+                    .fill(if look::contrast(){look::bg()}else{C::TRANSPARENT})
                     .inner_margin(egui::Margin {
                         left: 12,
                         right: 16,

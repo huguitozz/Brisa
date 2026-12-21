@@ -2,17 +2,28 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.6.2
+## Descargar Brisa 1.6.3
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.2/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.2/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.2_amd64.deb`. |
-| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.2/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
+| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.3/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.3/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.3_amd64.deb`. |
+| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.3/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
 
-Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.2/chunks](downloads/v1.6.2/chunks).
+Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.3/chunks](downloads/v1.6.3/chunks).
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.2/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.3/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.6.3
+ 
+- Diseño de cristal en la cabecera, navegación y paneles con degradados, transparencias y reflejos animados. El modo de alto contraste conserva superficies opacas.
+
+- Los movimientos sin identificador se reintentan tras descargar las carpetas. Brisa reconoce movimientos ya reflejados en destino y operaciones exclusivamente locales de mensajes importados. Si falta una correspondencia segura, **Revisar movimiento** permite consultar el asunto y cancelar solo ese reintento sin borrar el correo.
+- Recientes, Destacados y Papelera conservan la posición de la cabecera. La transición de opacidad se aplica únicamente a los resultados.
+
+![Correo en modo oscuro](assets/correo-163.jpg)
+
+![Documentos en modo oscuro](assets/documentos-163.jpg)
 
 ## Novedades de la versión 1.6.2
 

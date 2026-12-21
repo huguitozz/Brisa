@@ -206,15 +206,12 @@ fn timestamp(v: &Value) -> String {
         .unwrap_or_default()
 }
 fn panel() -> egui::Frame {
-    egui::Frame::new()
-        .fill(look::panel())
-        .inner_margin(12)
-        .corner_radius(12)
+    look::glass(true).inner_margin(12)
 }
 fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
         .fill(BLUE)
-        .corner_radius(8)
+        .corner_radius(16)
         .min_size(vec2(96., 32.))
 }
 fn get_array(db: &Connection, path: &str) -> Result<Vec<Value>> {
@@ -740,6 +737,7 @@ impl Library {
         let custom_templates = self.templates.clone().unwrap_or_default();
         egui::ScrollArea::vertical()
             .id_salt("doc_gallery")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
                 let margin = ((ui.available_width() - 1020.) * 0.5).max(10.);
                 ui.horizontal_top(|ui| {
@@ -803,7 +801,10 @@ impl Library {
                             for (i, label) in
                                 ["Recientes", "Destacados", "Papelera"].iter().enumerate()
                             {
-                                ui.selectable_value(&mut self.filter, i, *label);
+                                if ui.selectable_value(&mut self.filter, i, *label).changed() {
+                                    self.selected.clear();
+                                    ui.ctx().request_repaint();
+                                }
                             }
                             if self.filter==2 && ui.button("Vaciar papelera").clicked() {
                                 self.confirm_delete=Some(-1);
@@ -892,7 +893,15 @@ impl Library {
                             });
                         }
                         ui.add_space(8.);
-                        panel().inner_margin(0).show(ui, |ui| {
+                        panel().inner_margin(egui::Margin::symmetric(14,3)).show(ui, |ui| {
+                            let slot=ui.id().with("doc_tab_fade");
+                            let now=ui.input(|i|i.time);
+                            let start=ui.data_mut(|d|{
+                                let state=d.get_temp_mut_or_insert_with(slot,||(self.filter,now));
+                                if state.0!=self.filter { *state=(self.filter,now); }
+                                state.1
+                            });
+                            ui.multiply_opacity(0.65+0.35*crate::motion(ui.ctx(),start,0.14));
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.;
                             let mut count = 0;
@@ -1122,7 +1131,7 @@ impl Library {
         Ok(())
     }
     pub fn show(&mut self, ui: &mut Ui, db: &Connection, search: &str, notice: &mut String) {
-        crate::transition(ui, (self.open.is_some(),self.filter));
+        crate::transition(ui, (self.open.is_some(),));
         if self.open.is_none() {
             let period=std::time::Duration::from_secs(5);
             ui.ctx().request_repaint_after(period);

@@ -80,7 +80,7 @@ impl Scheduler {
                 }
                 let time = chrono::Local::now().format("%H:%M").to_string();
                 let message = if errors > 0 {
-                    format!("{time} · {errors} errores · {}",value["errors"][0].as_str().unwrap_or_default())
+                    if errors==1 {format!("{time} · 1 incidencia")} else {format!("{time} · {errors} incidencias")}
                 } else if skipped > 0 {
                     format!("{time} · {skipped} omitidos")
                 } else if count == 1 {

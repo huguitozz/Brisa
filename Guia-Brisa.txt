@@ -1,4 +1,4 @@
-BRISA 1.6.2  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.3  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -100,3 +100,4 @@ Formatos: exporta e importa DOCX, ODT y Markdown además de PDF, HTML y TXT. El 
 Actualizar todo (Ctrl+R) reintenta cambios y sincroniza todas las cuentas conectadas. Si falla un cambio se conserva el error. La recuperación de formato antiguo requiere el original HTML en el servidor.
 Configuración > Gestionar cuentas permite eliminar los datos de una cuenta en este equipo. Los documentos se conservan.
 Documentos refresca la lista local automáticamente. Vaciar papelera elimina los documentos que contiene y sus historiales tras confirmar.
+En Revisar movimiento se puede cancelar un reintento sin borrar el correo ni cambiar el servidor.
