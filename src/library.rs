@@ -1301,12 +1301,7 @@ fn card(ui: &mut Ui, i: usize, w: f32) -> bool {
         r.max - vec2(0., 4. * hover),
     );
     let p = ui.painter();
-    let accent = [
-        BLUE,
-        BLUE,
-        Color32::from_rgb(0, 125, 94),
-        Color32::from_rgb(175, 77, 21),
-    ][i];
+    let accent = BLUE;
     p.rect_filled(
         r,
         12.,
@@ -1316,24 +1311,7 @@ fn card(ui: &mut Ui, i: usize, w: f32) -> bool {
             look::panel()
         },
     );
-    let bg = [
-        look::choose(
-            Color32::from_rgb(242, 246, 255),
-            Color32::from_rgb(31, 44, 67),
-        ),
-        look::choose(
-            Color32::from_rgb(222, 232, 255),
-            Color32::from_rgb(34, 57, 99),
-        ),
-        look::choose(
-            Color32::from_rgb(215, 244, 235),
-            Color32::from_rgb(22, 65, 66),
-        ),
-        look::choose(
-            Color32::from_rgb(255, 230, 207),
-            Color32::from_rgb(81, 53, 43),
-        ),
-    ][i];
+    let bg = look::choose(Color32::from_rgb(224, 236, 255), Color32::from_rgb(31, 57, 99));
     let top = egui::Rect::from_min_max(r.min + vec2(2., 2.), r.max - vec2(2., 36.));
     p.rect_filled(top, 10., bg);
     let mid = top.center();

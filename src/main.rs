@@ -174,7 +174,6 @@ impl Brisa {
                 .fill(crate::mix(look::bg()..=BLUE, progress))
                 .corner_radius(18);
                 let tab=ui.add_sized([if docs { 120. } else { 118. }, 36.], b);
-                look::glint(ui,&tab);
                 if tab.clicked()
                     && !active
                 {

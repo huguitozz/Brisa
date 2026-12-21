@@ -58,7 +58,6 @@ fn action(ui: &mut Ui, title: &str, width: f32) -> bool {
             .fill(BLUE)
             .corner_radius(18),
     );
-    look::glint(ui,&response);
     response.clicked()
 }
 fn tag_color(label: &str) -> Color {
@@ -2832,7 +2831,6 @@ fn side_entry(
             ),
         );
     }
-    if selected {look::glint(ui,&response);}
     if let Some((kind, count)) = folder {
         look::folder(
             &p,

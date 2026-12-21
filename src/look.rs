@@ -90,7 +90,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         let v = &mut s.visuals;
         v.window_corner_radius=18.into();
         v.window_stroke=egui::Stroke::new(1.,line());
-        v.widgets.inactive.bg_stroke=egui::Stroke::new(1.,choose(C::from_white_alpha(210),C::from_white_alpha(36)));
+        v.widgets.inactive.bg_stroke=egui::Stroke::new(1.,line());
         v.panel_fill = bg();
         v.window_fill = panel();
         v.extreme_bg_color = choose(C::from_rgb(249, 251, 255), C::from_rgb(17, 25, 42));
@@ -100,7 +100,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         v.widgets.inactive.weak_bg_fill =
             choose(C::from_rgb(227, 235, 249), C::from_rgb(39, 51, 74));
         v.widgets.hovered.weak_bg_fill = hover();
-        v.widgets.hovered.expansion=1.5;
+        v.widgets.hovered.expansion=0.;
+        v.widgets.active.expansion=0.;
         v.widgets.hovered.bg_stroke=egui::Stroke::new(1.,accent());
         v.widgets.active.bg_stroke.color = accent();
         v.selection.bg_fill = soft();
@@ -256,15 +257,13 @@ pub fn action(ui:&mut egui::Ui,title:&str)->egui::Response {
     let key=ui.next_auto_id().with("brisa-hover");
     let over=ui.data(|d|d.get_temp::<bool>(key).unwrap_or(false));
     let t=ui.ctx().animate_bool_with_time(key,over,0.16);
-    let fill=crate::mix(C::from_rgb(35,87,193)..=C::from_rgb(17,113,139),t);
+    let fill=crate::mix(crate::BLUE..=C::from_rgb(21,69,186),t);
     let r=ui.add(egui::Button::new(egui::RichText::new(title).strong().color(C::WHITE)).fill(fill).corner_radius(15.));
-    glint(ui,&r);
+
     if over!=r.hovered(){ui.data_mut(|d|d.insert_temp(key,r.hovered()));ui.ctx().request_repaint();}
     r
 }
 
-// El fondo se interpola en una malla fija. No se lee el escritorio ni se
-// recalculan filtros de desenfoque para cada fila al desplazar la lista.
 thread_local! { static GLASS: Cell<u8> = const { Cell::new(50) }; }
 pub fn transparency()->u8 { GLASS.get() }
 pub fn set_transparency(value:u8){ GLASS.set(value.min(75)); }
@@ -275,60 +274,19 @@ pub fn layer(color:C, opacity:f32)->C {
 pub fn backdrop(ctx:&egui::Context) {
     if contrast(){return;}
     let opacity=1.-f32::from(transparency())/100.;
-    let rect=ctx.screen_rect();
-    let mut mesh=egui::Mesh::default();
-    let n=20u32;
-    for y in 0..=n {
-        for x in 0..=n {
-            let u=x as f32/n as f32;
-            let v=y as f32/n as f32;
-            let mut color=bg();
-            for (cx,cy,tint) in [
-                (0.03,0.12,choose(C::from_rgb(176,216,255),C::from_rgb(24,66,103))),
-                (0.78,0.02,choose(C::from_rgb(221,201,255),C::from_rgb(58,43,99))),
-                (0.90,0.87,choose(C::from_rgb(173,239,231),C::from_rgb(13,71,79))),
-            ] {
-                let w=(-9.0*((u-cx).powi(2)+(v-cy).powi(2))).exp();
-                color=crate::mix(color..=tint,w);
-            }
-            mesh.colored_vertex(rect.min+vec2(u*rect.width(),v*rect.height()),layer(color,opacity));
-            if x<n && y<n {
-                let a=y*(n+1)+x;
-                mesh.add_triangle(a,a+1,a+n+1);
-                mesh.add_triangle(a+1,a+n+2,a+n+1);
-            }
-        }
-    }
-    ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::mesh(mesh));
+    let blue = choose(C::from_rgb(220, 234, 255), C::from_rgb(14, 36, 76));
+    ctx.layer_painter(egui::LayerId::background())
+        .rect_filled(ctx.screen_rect(), 0, layer(blue, opacity));
 }
 
 pub fn glass(opaque:bool)->egui::Frame {
     let tint=if contrast(){panel()} else {
         choose(C::from_white_alpha(if opaque{114}else{58}),
-            C::from_rgba_unmultiplied(23,34,56,if opaque{103}else{49}))
+            C::from_rgba_unmultiplied(18,39,75,if opaque{103}else{49}))
     };
     egui::Frame::new().fill(tint).corner_radius(19)
-        .stroke(egui::Stroke::new(1.,if contrast(){line()}else{choose(C::from_white_alpha(232),C::from_white_alpha(44))}))
+        .stroke(egui::Stroke::new(1.,line()))
         .shadow(egui::epaint::Shadow{offset:[0,4],blur:14,spread:0,color:C::from_black_alpha(if dark(){34}else{14})})
-}
-
-pub fn glint(ui:&egui::Ui,response:&egui::Response) {
-    if contrast(){return;}
-    let r=response.rect.shrink(0.7);
-    if r.width()<30. || r.height()<16.{return;}
-    let h=ui.ctx().animate_bool_with_time(response.id.with("gloss"),response.hovered(),0.18);
-    let p=ui.painter();
-    let radius=(r.height()/2.).min(18.);
-    p.rect_stroke(r,radius,egui::Stroke::new(1.,C::from_white_alpha((40.+h*54.) as u8)),egui::StrokeKind::Inside);
-    let start=r.left()+radius;
-    let end=r.right()-radius;
-    let cx=start+(end-start)*(0.28+0.38*h);
-    for i in 0..16 {
-        let u=i as f32/16.;
-        let x=egui::lerp(start..=end,u);
-        let a=(1.-(x-cx).abs()/r.width()*1.8).max(0.);
-        p.line_segment([egui::pos2(x,r.top()+0.6),egui::pos2(egui::lerp(start..=end,u+1./16.),r.top()+0.6)],(1.2,C::from_white_alpha((a*155.) as u8)));
-    }
 }
 
 #[test]
