@@ -185,7 +185,7 @@ struct RemoteFolder {
     delimiter: String,
     attributes: String,
     selectable: bool,
-    virtual_folder: bool,
+
 }
 
 pub fn classify_folder(remote: &str, attributes: &str) -> String {
@@ -245,21 +245,13 @@ fn discover_folders(
         let selectable = !name
             .attributes()
             .contains(&::imap::types::NameAttribute::NoSelect);
-        let lower = remote.to_ascii_lowercase();
-        let virtual_folder = attributes.to_ascii_lowercase().contains("all")
-            || lower.contains("all mail")
-            || lower.contains("todos los mensajes")
-            || lower.contains("important")
-            || lower.contains("importantes")
-            || lower.contains("starred")
-            || lower.contains("destacados");
         let folder = RemoteFolder {
             local: classify_folder(&remote, &attributes),
             remote,
             delimiter: name.delimiter().unwrap_or_default().to_owned(),
             attributes,
             selectable,
-            virtual_folder,
+
         };
         db.execute(
             r#"INSERT INTO mail_folders(owner,remote_name,local_folder,delimiter,attributes)
@@ -279,7 +271,7 @@ fn discover_folders(
                 delimiter: String::new(),
                 attributes: String::new(),
                 selectable: true,
-                virtual_folder: false,
+
             },
         );
     }
@@ -294,7 +286,7 @@ fn discover_folders(
         _ => 6,
     });
     folders.dedup_by(|a, b| a.remote == b.remote);
-    folders.truncate(120);
+    
     Ok(folders)
 }
 
@@ -321,7 +313,7 @@ fn sync_folder(
     folder: &RemoteFolder,
     report: &mut Value,
 ) -> Result<()> {
-    if !folder.selectable || folder.virtual_folder {
+    if !folder.selectable {
         return Ok(());
     }
     let mailbox = session.select(&folder.remote)?;
@@ -362,6 +354,20 @@ fn sync_folder(
             report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
         }
     }
+    // Reparar originales que faltan sin alterar las banderas del usuario.
+    let missing = {
+        let mut stmt=db.prepare("SELECT remote_uid,id FROM messages m WHERE owner=? AND remote_folder=? AND remote_uidvalidity=? AND remote_uid IS NOT NULL AND NOT EXISTS(SELECT 1 FROM mail_mime WHERE mid=m.id AND (html IS NOT NULL OR raw IS NOT NULL)) ORDER BY remote_uid DESC LIMIT 32")?;
+        stmt.query_map(params![me,folder.remote,validity], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<HashMap<_,_>>>()?
+    };
+    for (uid,mid) in missing {
+        let rows=session.uid_fetch(uid.to_string(),format!("(UID BODY.PEEK[]<0.{}>)",LIMIT+1))?;
+        if let Some(raw)=rows.iter().find(|f| f.uid==Some(uid)).and_then(|f|f.body()).filter(|b|b.len()<=LIMIT) {
+            if let Ok(msg)=crate::mail::decode_message(me,raw) {
+                crate::mail::save_mime(db,mid,msg.html,None,Some(raw))?;
+                report["changed"]=json!(report["changed"].as_u64().unwrap_or_default()+1);
+            }
+        }
+    }
     // Banderas de mensajes ya conocidos, en lotes.
     let known_uids: Vec<u32> = known
         .keys()
@@ -387,7 +393,7 @@ fn sync_folder(
                 r#"UPDATE messages SET unread=?,starred=?,answered=?,remote_flags=?,
                    label=CASE WHEN ?<>'' THEN ? ELSE label END,
                    folder=CASE WHEN folder IN ('snoozed','scheduled') THEN folder ELSE ? END
-                   WHERE id=? AND owner=?"#,
+                   WHERE id=? AND owner=? AND NOT EXISTS(SELECT 1 FROM mail_outbox WHERE message_id=messages.id AND state IN ('pending','error'))"#,
                 params![
                     !flags.contains("\\Seen"),
                     flags.contains("\\Flagged"),
@@ -670,7 +676,10 @@ fn process_operation(
                 .filter(|s| !s.is_empty())
                 .context("El mensaje aún no está en el servidor")?;
             let uid = payload_uid(payload)?;
-            session.select(source)?;
+            let mailbox=session.select(source)?;
+            if let Some(expected)=payload["remote_uidvalidity"].as_u64() {
+                ensure!(mailbox.uid_validity.map(u64::from)==Some(expected),"La carpeta ha cambiado de identidad");
+            }
             match action {
                 "flags" => {
                     if let Some(unread) = payload["unread"].as_bool() {
@@ -748,10 +757,20 @@ fn process_outbox(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (id, message_id, action, payload, attempts) in operations {
-        let payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+        let original=payload.clone();
+        let mut payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+        if matches!(action.as_str(),"flags"|"move"|"label"|"delete") && payload_uid(&payload).is_err() {
+            if let Some(mid)=message_id {
+                if let Ok((folder,uid,validity))=db.query_row("SELECT remote_folder,remote_uid,remote_uidvalidity FROM messages WHERE owner=? AND id=?",params![me,mid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?))) {
+                    payload["remote_folder"]=json!(folder);
+                    payload["remote_uid"]=json!(uid);
+                    payload["remote_uidvalidity"]=json!(validity);
+                }
+            }
+        }
         match process_operation(session, db, me, &action, message_id, &payload, capabilities) {
             Ok(()) => {
-                db.execute("DELETE FROM mail_outbox WHERE id=?", [id])?;
+                db.execute("DELETE FROM mail_outbox WHERE id=? AND payload=?", params![id,original])?;
                 report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
             }
             Err(error) => {
@@ -760,12 +779,12 @@ fn process_outbox(
                     .copied()
                     .unwrap_or(3600);
                 db.execute(
-                    "UPDATE mail_outbox SET state='error',attempts=attempts+1,next_try=?,last_error=?,updated=? WHERE id=?",
+                    "UPDATE mail_outbox SET state='error',attempts=attempts+1,next_try=?,last_error=?,updated=? WHERE id=? AND payload=?",
                     params![
                         (chrono::Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339(),
                         error.to_string(),
                         chrono::Utc::now().to_rfc3339(),
-                        id
+                        id,original
                     ],
                 )?;
                 if let Some(errors) = report["errors"].as_array_mut() {
@@ -798,6 +817,7 @@ fn download(db: &Connection, me: &str) -> Result<Value> {
         }
     }
     // Las reglas pueden haber generado movimientos durante la descarga.
+    db.execute("UPDATE mail_outbox SET next_try='' WHERE owner=? AND state='error' AND action IN ('flags','move','label') AND json_valid(payload) AND json_extract(payload,'$.remote_uid') IS NULL AND EXISTS(SELECT 1 FROM messages m WHERE m.owner=? AND m.id=mail_outbox.message_id AND m.remote_uid IS NOT NULL)",params![me,me])?;
     process_outbox(&mut session, db, me, &capabilities, &mut report)?;
     let _ = session.logout();
     Ok(report)

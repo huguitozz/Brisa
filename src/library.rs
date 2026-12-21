@@ -138,6 +138,7 @@ pub struct Library {
     selected: HashSet<i64>,
     search_cache: Option<(String, Vec<Value>)>,
     properties: Option<Properties>,
+    refreshed: Option<std::time::Instant>,
     confirm_delete: Option<i64>,
     open: Option<Open>,
 }
@@ -581,7 +582,7 @@ enum Action {
     Toggle(i64),
     ExportSelected(&'static str),
     PermanentDelete(i64),
-    Refresh,
+
 }
 impl Library {
     pub fn flush(&mut self, db: &Connection) -> Result<()> {
@@ -804,8 +805,8 @@ impl Library {
                             {
                                 ui.selectable_value(&mut self.filter, i, *label);
                             }
-                            if ui.small_button("Actualizar").clicked() {
-                                action = Some(Action::Refresh);
+                            if self.filter==2 && ui.button("Vaciar papelera").clicked() {
+                                self.confirm_delete=Some(-1);
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -1019,7 +1020,7 @@ impl Library {
                 .open(&mut active)
                 .collapsible(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("Este documento y su historial se borrarán para siempre.");
+                    ui.label(if id == -1 {"Se borrarán todos los documentos de la papelera y sus historiales, incluso los ocultos por filtros."} else {"Este documento y su historial se borrarán para siempre."});
                     ui.horizontal(|ui| {
                         if ui.button("Borrar para siempre").clicked() {
                             confirmed = true;
@@ -1033,16 +1034,20 @@ impl Library {
                 active = false;
             }
             if confirmed {
-                api(
-                    db,
-                    "/api/docs",
-                    Some(json!({"id":id,"permanent_delete":true})),
-                )?;
+                if id == -1 {
+                    let tx=db.unchecked_transaction()?;
+                    tx.execute("DELETE FROM history WHERE id IN (SELECT id FROM docs WHERE trash=1)",[])?;
+                    tx.execute("DELETE FROM docs WHERE trash=1",[])?;
+                    tx.commit()?;
+                    self.selected.clear();
+                } else {
+                    api(db,"/api/docs",Some(json!({"id":id,"permanent_delete":true})))?;
+                }
                 self.confirm_delete = None;
                 self.selected.remove(&id);
                 self.list = None;
                 self.search_cache = None;
-                *notice = "Documento borrado para siempre".into();
+                *notice = if id == -1 {"Papelera vaciada"} else {"Documento borrado para siempre"}.into();
                 ui.ctx().request_repaint();
             } else if !active {
                 self.confirm_delete = None;
@@ -1110,18 +1115,24 @@ impl Library {
             }
             Some(Action::ExportSelected(ext)) => self.export_selected(db, ext, notice)?,
             Some(Action::PermanentDelete(id)) => self.confirm_delete = Some(id),
-            Some(Action::Refresh) => {
-                self.list = None;
-                self.templates = None;
-                self.search_cache = None;
-            }
+
             None => return Ok(()),
         }
         ui.ctx().request_repaint();
         Ok(())
     }
     pub fn show(&mut self, ui: &mut Ui, db: &Connection, search: &str, notice: &mut String) {
-        crate::transition(ui, (self.open.is_some(),));
+        crate::transition(ui, (self.open.is_some(),self.filter));
+        if self.open.is_none() {
+            let period=std::time::Duration::from_secs(5);
+            ui.ctx().request_repaint_after(period);
+            if self.refreshed.is_none_or(|t|t.elapsed()>=period) {
+                self.refreshed=Some(std::time::Instant::now());
+                self.list=None;
+                self.templates=None;
+                self.search_cache=None;
+            }
+        }
         let result = if let Some(open) = &mut self.open {
             match open.page(ui, db, notice) {
                 Ok(true) => {
@@ -1169,7 +1180,7 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Ac
     let ui = &mut child;
     ui.spacing_mut().item_spacing.y = 4.;
     let roomy = ui.available_width() > 610.;
-    let width = (ui.available_width() - if roomy { 315. } else { 154. }).max(40.);
+    let width = (ui.available_width() - if roomy { 415. } else { 254. }).max(40.);
     let preview = field(item, "preview");
     let mut checked = selected;
     if ui.checkbox(&mut checked, "").changed() {
@@ -1243,11 +1254,10 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Ac
                     action = Some(Action::Properties(id));
                     ui.close_menu();
                 }
-                if ui.button("Mover a la papelera").clicked() {
-                    action = Some(Action::Patch(json!({"id":id,"trash":true})));
-                    ui.close_menu();
-                }
             });
+            if ui.button("Papelera").on_hover_text("Mover a la papelera").clicked() {
+                action = Some(Action::Patch(json!({"id":id,"trash":true})));
+            }
             let star = item["starred"] == true;
             if ui
                 .selectable_label(star, if star { "Destacado" } else { "Destacar" })

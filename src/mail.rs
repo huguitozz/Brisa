@@ -452,7 +452,7 @@ pub fn init(db: &Connection) -> Result<()> {
     // en correspondencia remota para no duplicar INBOX al sincronizar carpetas.
     {
         let mut stmt = db.prepare(
-            "SELECT mid,source,uid FROM mail_mime WHERE uid IS NOT NULL AND source IS NOT NULL",
+            "SELECT mid,source,uid FROM mail_mime WHERE uid IS NOT NULL AND source LIKE '[%'",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -748,6 +748,8 @@ pub fn import_remote_message(
     remote_flags: &str,
 ) -> Result<i64> {
     let msg = decode_message(me, raw)?;
+    let scoped = origin.map(|(folder,_)| format!("imap:{}",json!([me,folder,uidvalidity])));
+    let mime_origin = if uidvalidity.is_some() { scoped.as_deref().zip(origin.map(|o|o.1)) } else { origin };
     let remote_folder = origin.map(|o| o.0).unwrap_or_default();
     let remote_uid = origin.map(|o| i64::from(o.1));
     let existing: Option<i64> = if let (Some(uid), Some(validity)) = (remote_uid, uidvalidity) {
@@ -770,6 +772,12 @@ pub fn import_remote_message(
             .ok()
         })?
     });
+    // Antes de 1.5 no se conservaba el UID. Solo vincular una copia
+    // inequívoca de la misma cuenta, con el mismo texto y cabeceras.
+    let existing=existing.or_else(||{
+        if uidvalidity.is_none() || folder!="inbox" {return None;}
+        db.query_row(r#"SELECT min(id) FROM messages WHERE owner=? AND sender=? AND "to"=? AND subject=? AND date=? AND body=? AND remote_uid IS NULL AND folder='inbox' AND label!='Importado' AND NOT EXISTS(SELECT 1 FROM mail_mime WHERE mid=messages.id) HAVING count(*)=1"#,params![me,msg.key.sender,msg.key.to,msg.key.subject,msg.key.date.to_rfc3339(),msg.body],|r|r.get(0)).ok()
+    });
     if let Some(mid) = existing {
         db.execute(
             r#"UPDATE messages SET folder=?,unread=?,starred=?,label=?,
@@ -790,7 +798,7 @@ pub fn import_remote_message(
                 me
             ],
         )?;
-        save_mime(db, mid, msg.html, origin, Some(raw))?;
+        save_mime(db, mid, msg.html, mime_origin, Some(raw))?;
         return Ok(mid);
     }
     let mid = Mail {
@@ -822,7 +830,7 @@ pub fn import_remote_message(
             mid
         ],
     )?;
-    save_mime(db, mid, msg.html, origin, Some(raw))?;
+    save_mime(db, mid, msg.html, mime_origin, Some(raw))?;
     Ok(mid)
 }
 
@@ -1070,6 +1078,16 @@ pub fn enqueue(
     if owner.ends_with("@local") {
         return Ok(());
     }
+    let mut payload=payload;
+    if action=="flags" && message_id.is_some() {
+        if let Ok(previous)=db.query_row("SELECT payload FROM mail_outbox WHERE owner=? AND message_id=? AND action='flags' AND state IN ('pending','error') ORDER BY id DESC LIMIT 1",params![owner,message_id],|r|r.get::<_,String>(0)) {
+            if let Ok(old)=serde_json::from_str::<Value>(&previous) {
+                for key in ["starred","unread","answered"] {
+                    if payload[key].is_null() && old[key].is_boolean(){payload[key]=old[key].clone();}
+                }
+            }
+        }
+    }
     let now = Utc::now().to_rfc3339();
     // Las operaciones repetidas sobre el mismo mensaje se fusionan: solo
     // importa el estado final de banderas, etiqueta, movimiento o borrador.
@@ -1111,6 +1129,10 @@ fn queue_change(db: &Connection, id: i64, action: &str, mut payload: Value) -> R
         return Ok(());
     };
     let owner = snapshot["owner"].as_str().unwrap_or_default().to_owned();
+    if matches!(action,"flags"|"move"|"label") && snapshot["remote_uid"].is_null() &&
+        db.query_row("SELECT label='Importado' OR folder='scheduled' FROM messages WHERE id=?",[id],|r|r.get::<_,bool>(0)).unwrap_or(false) {
+        return Ok(());
+    }
     if let (Some(target), Some(source)) = (payload.as_object_mut(), snapshot.as_object()) {
         for (key, value) in source {
             target.entry(key.clone()).or_insert_with(|| value.clone());
@@ -1655,6 +1677,7 @@ fn list(db: &Connection, me: &str) -> Result<Value> {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let last_failure:String=db.query_row("SELECT action || ' · ' || last_error FROM mail_outbox WHERE state='error' AND (? OR owner=?) ORDER BY updated DESC LIMIT 1",params![me=="*",me],|r|r.get(0)).unwrap_or_default();
     let outbox_pending: i64 = db.query_row(
         "SELECT count(*) FROM mail_outbox WHERE state IN ('pending','error') AND (? OR owner=?)",
         params![unified, me],
@@ -1674,7 +1697,7 @@ fn list(db: &Connection, me: &str) -> Result<Value> {
         "accounts":accounts,"account_details":account_rows,"messages":msgs,
         "folders":folders,"contacts":contacts,"rules":rules,"templates":templates,
         "trusted":trusted,"saved_searches":saved,"settings":settings,
-        "outbox_pending":outbox_pending,"unread_total":unread_total
+        "last_failure":last_failure,"outbox_pending":outbox_pending,"unread_total":unread_total
     }))
 }
 
@@ -2587,5 +2610,25 @@ fn mime_roundtrip() -> Result<()> {
             .get::<_, usize>(0))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn separate_accounts_and_remove_local() -> Result<()> {
+    let db=Connection::open_in_memory()?;
+    init(&db)?;
+    let raw=b"From: a@example.org\r\nSubject: Prueba\r\nDate: Tue, 15 Dec 2026 10:11:12 +0100\r\nContent-Type: text/html\r\n\r\n<b>Hola</b>";
+    for owner in ["one@example.org","two@example.org"] {
+        let mid=import_remote_message(&db,owner,raw,true,false,"","inbox",Some(("INBOX",1)),Some(9),"")?;
+        assert!(read_mime(&db,owner,mid)?.flatten().unwrap().contains("Hola"));
+        enqueue(&db,owner,Some(mid),"flags",json!({"starred":true}))?;
+        enqueue(&db,owner,Some(mid),"flags",json!({"unread":false,"starred":null}))?;
+        let p:String=db.query_row("SELECT payload FROM mail_outbox WHERE owner=?",[owner],|r|r.get(0))?;
+        assert_eq!(serde_json::from_str::<Value>(&p)?["starred"],true);
+    }
+    assert!(crate::account::remove_local(&db,"one@example.org")?);
+    assert_eq!(db.query_row("SELECT me FROM active_profile",[],|r|r.get::<_,String>(0))?,"two@example.org");
+    assert_eq!(db.query_row("SELECT count(*) FROM mail_mime",[],|r|r.get::<_,i64>(0))?,1);
+    assert!(!crate::account::remove_local(&db,"two@example.org")?);
     Ok(())
 }

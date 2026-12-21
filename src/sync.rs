@@ -38,6 +38,7 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    pub fn busy(&self) -> bool { self.job.is_some() }
     pub fn refresh(&mut self, me: &str) {
         if me == "*" {
             self.next.clear();
@@ -79,7 +80,7 @@ impl Scheduler {
                 }
                 let time = chrono::Local::now().format("%H:%M").to_string();
                 let message = if errors > 0 {
-                    format!("{time} · {errors} carpetas con error")
+                    format!("{time} · {errors} errores · {}",value["errors"][0].as_str().unwrap_or_default())
                 } else if skipped > 0 {
                     format!("{time} · {skipped} omitidos")
                 } else if count == 1 {
@@ -90,7 +91,7 @@ impl Scheduler {
                     format!("Al día · {time}")
                 };
                 self.status.insert(user, message);
-                changed > 0 || matches!(kind, JobKind::Send(_))
+                changed > 0 || matches!(kind, JobKind::Send(_) | JobKind::Sync)
             }
             Err(error) => {
                 self.status.insert(
@@ -98,7 +99,7 @@ impl Scheduler {
                     if matches!(kind, JobKind::Send(_)) {
                         format!("No se pudo enviar: {error}")
                     } else {
-                        "Error IMAP · reintento en 2 min".into()
+                        format!("Error IMAP · {error}")
                     },
                 );
                 matches!(kind, JobKind::Send(_))

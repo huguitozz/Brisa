@@ -279,11 +279,14 @@ pub fn check_update() -> Result<Option<UpdateInfo>> {
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(format!("Brisa/{VERSION}"))
         .build()?;
-    let value: serde_json::Value = client
-        .get("https://api.github.com/repos/huguitozz/Brisa/releases/latest")
-        .send()?
-        .error_for_status()?
-        .json()?;
+    let response=client.get("https://api.github.com/repos/huguitozz/Brisa/releases/latest").send();
+    let value:serde_json::Value=match response {
+        Ok(r) if r.status().is_success()=>r.json()?,
+        _=>{
+            let manifest=client.get("https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/latest.json").send()?.error_for_status()?;
+            manifest.json()?
+        }
+    };
     let tag = value["tag_name"].as_str().unwrap_or_default().to_owned();
     if tag.is_empty() || !is_newer(&tag, VERSION) {
         return Ok(None);

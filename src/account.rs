@@ -445,3 +445,22 @@ mod tests {
         assert!(validate_oauth(&account).is_ok());
     }
 }
+
+pub fn remove_local(db:&Connection,email:&str)->Result<bool>{
+    let tx=db.unchecked_transaction()?;
+    let remember:bool=tx.query_row("SELECT remember_secret FROM profiles WHERE email=?",[email],|r|r.get(0))?;
+    for table in ["attachments","message_labels","mail_mime"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE mid IN (SELECT id FROM messages WHERE owner=?)"),[email])?;
+    }
+    for table in ["messages","mail_outbox","mail_settings","contacts","mail_folders","mail_rules","mail_templates","trusted_senders","saved_searches"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE owner=?"),[email])?;
+    }
+    tx.execute("DELETE FROM profiles WHERE email=?",[email])?;
+    tx.execute("DELETE FROM active_profile WHERE me=? OR NOT EXISTS(SELECT 1 FROM profiles)",[email])?;
+    tx.execute("INSERT OR IGNORE INTO active_profile(id,me) SELECT 1,email FROM profiles ORDER BY email LIMIT 1",[])?;
+    let has=tx.query_row("SELECT EXISTS(SELECT 1 FROM profiles)",[],|r|r.get(0))?;
+    if remember {delete_secret(email)?;}
+    tx.commit()?;
+    crate::setup::forget_session(email);
+    Ok(has)
+}

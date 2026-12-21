@@ -856,6 +856,7 @@ pub struct Inbox {
     new_label: String,
     mime: Option<Option<String>>,
     plain: bool,
+    attempted_html: Option<i64>,
     recovery: Option<(i64, std::sync::mpsc::Receiver<Option<bool>>)>,
     settings_open: bool,
     forms: MailForms,
@@ -946,6 +947,7 @@ impl Inbox {
                 self.mime = crate::mail::read_mime(db, &owner, i)?;
                 self.plain = false;
                 self.opened = Some(i);
+                self.attempted_html = None;
                 self.cursor_id = Some(i);
                 self.checked.clear();
                 self.force_sync = Some(owner);
@@ -1067,9 +1069,8 @@ impl Inbox {
                 self.reset();
             }
             Command::Sync => {
-                if let Some(data) = &self.data {
-                    self.force_sync = Some(s(&data["me"]).into());
-                }
+                self.force_sync = Some("*".into());
+                self.data=None;
                 return Ok(());
             }
         }
@@ -1246,6 +1247,9 @@ impl Inbox {
                 .small()
                 .color(look::muted()),
             );
+        }
+        if !s(&data["last_failure"]).is_empty() {
+            ui.small(s(&data["last_failure"]));
         }
         if ui.button("+ Añadir correo").clicked() {
             self.setup_request = Some(String::new());
@@ -1522,7 +1526,7 @@ impl Inbox {
                                 && s(&value["owner"]) == s(&m["owner"])
                                 && value["load_images"] == true
                         });
-                        crate::mailview::show_with_images(ui, html, trusted);
+                        crate::mailview::show_with_images(ui, html, trusted || crate::general::get(db,"external_images").as_deref()!=Some("0"));
                     }
                 } else if self.mime.is_none()
                     && crate::imap::enabled(owner)
@@ -1531,7 +1535,7 @@ impl Inbox {
                 {
                     if self.recovery.is_some() {
                         ui.label("Buscando el original en el servidor…");
-                    } else if ui
+                    } else if self.attempted_html != Some(id(m)) || ui
                         .button("Recuperar formato original")
                         .on_hover_text(
                             "Busca en el servidor el HTML de este mensaje antiguo.",
@@ -1544,6 +1548,7 @@ impl Inbox {
                             let mid = id(m);
                             let ctx = ui.ctx().clone();
                             let (tx, rx) = std::sync::mpsc::channel();
+                            self.attempted_html=Some(mid);
                             self.recovery = Some((mid, rx));
                             std::thread::spawn(move || {
                                 let _ = tx.send(crate::imap::recover(&path, &owner, mid).ok());
@@ -1611,12 +1616,8 @@ impl Inbox {
             if ui.selectable_label(self.unread, "Sin leer").clicked() {
                 self.unread = true;
             }
-            if ui.button("Actualizar").on_hover_text("Ctrl+R").clicked() {
-                *cmd = if data["imap"] == true {
-                    Command::Sync
-                } else {
-                    Command::Reload
-                }
+            if crate::look::action(ui,"Actualizar todo").on_hover_text("Todas las cuentas conectadas y sus carpetas · Ctrl+R").clicked() {
+                *cmd = Command::Sync
             }
             if !self.query.is_empty() && ui.button("Guardar búsqueda").clicked() {
                 self.settings_open = true;
@@ -2526,7 +2527,14 @@ impl Inbox {
     pub fn show(&mut self, ui: &mut Ui, db: &Connection, search: &str, notice: &mut String) {
         if self.data.is_none() {
             match crate::api(db, "/api/mail", None) {
-                Ok(data) => self.data = Some(Arc::new(data)),
+                Ok(data) => {
+                    self.data=Some(Arc::new(data));
+                    if let Some(mid)=self.opened {
+                        if self.mime.as_ref().and_then(Option::as_ref).is_none(){
+                            self.mime=crate::mail::read_mime(db,&self.owner_of(mid),mid).unwrap_or_default();
+                        }
+                    }
+                },
                 Err(e) => {
                     ui.label(format!("No se pudo abrir el buzón: {e}"));
                     return;
@@ -2621,11 +2629,7 @@ impl Inbox {
                 self.focus_search_request = true;
             }
             if ctrl_r {
-                cmd = if data["imap"] == true {
-                    Command::Sync
-                } else {
-                    Command::Reload
-                };
+                cmd = Command::Sync;
             }
             if !typing && !self.settings_open {
                 let pressed = |key| ui.input(|input| input.key_pressed(key));

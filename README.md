@@ -2,17 +2,25 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.6.1
+## Descargar Brisa 1.6.2
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.1/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.1/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.1_amd64.deb`. |
-| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.1/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
+| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.2/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.2/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.2_amd64.deb`. |
+| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.2/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
 
-Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.1/chunks](downloads/v1.6.1/chunks).
+Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.2/chunks](downloads/v1.6.2/chunks).
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.1/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.2/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.6.2
+
+- **Actualizar todo** o Ctrl+R solicita todas las cuentas conectadas y sus carpetas seleccionables, incluidas las vistas virtuales. Un mismo mensaje puede figurar en varias carpetas. Los errores conservan su operación pendiente y muestran el motivo.
+- Se recupera el HTML disponible de correos antiguos durante la sincronización o al abrirlos. Los mensajes enviados solo como texto se mantienen en texto. El visor nativo simplifica estilos complejos.
+- En **Configuración** puedes conectar o eliminar cuentas locales y desactivar las imágenes externas, activadas de forma predeterminada. Cargarlas puede revelar la apertura al remitente. Las excepciones de confianza siguen vigentes.
+- Documentos actualiza la lista local automáticamente. Hay acceso directo a la papelera y confirmación para vaciarla, incluidos los historiales.
+- El comprobador usa también el archivo de versión del repositorio cuando GitHub Releases no está disponible. Quienes tengan 1.6.1 deben instalar esta actualización manualmente.
 
 ## Novedades de la versión 1.6.1
 

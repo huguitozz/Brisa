@@ -121,6 +121,7 @@ struct Brisa {
     mail: inbox::Inbox,
     docs: library::Library,
     is_docs: bool,
+    remove_email: Option<String>,
     settings_open: bool,
     search: String,
     notice: String,
@@ -230,6 +231,7 @@ impl Brisa {
         let mut open = true;
         let mut action = "";
         let mut connect = None;
+        let mut remove=None;
         let account: String = self
             .db
             .query_row("SELECT me FROM active_profile WHERE id=1", [], |r| r.get(0))
@@ -318,8 +320,29 @@ impl Brisa {
                         .small()
                         .color(look::muted()),
                     );
-                    if ui.button("Añadir o conectar correo").clicked() {
-                        connect = Some(account.clone());
+                    let mut external=general::get(&self.db,"external_images").as_deref()!=Some("0");
+                    if ui.checkbox(&mut external,"Cargar imágenes externas al abrir correos").changed() {
+                        if let Err(e)=general::set(&self.db,"external_images",if external {"1"} else {"0"}) {self.notice=e.to_string();}
+                    }
+                    ui.small("El remitente puede detectar la apertura. Si lo desactivas, se mantienen las excepciones de confianza.");
+                    ui.add_space(8.);
+                    ui.strong("Gestionar cuentas");
+                    let profiles=self.db.prepare("SELECT email FROM profiles ORDER BY email").and_then(|mut q|q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()).unwrap_or_default();
+                    for email in profiles {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(&email);
+                            if ui.button("Conectar").clicked(){connect=Some(email.clone());}
+                            if ui.button("Eliminar").clicked(){self.remove_email=Some(email.clone());}
+                        });
+                        if self.remove_email.as_ref()==Some(&email) {
+                            ui.label("Se eliminarán los correos, borradores, contactos y cambios pendientes de esta cuenta en este equipo. El servidor y los documentos se conservan.");
+                            if self.scheduler.busy(){ui.small("Espera a que termine la sincronización.");}
+                            if ui.add_enabled(!self.scheduler.busy(),egui::Button::new("Confirmar eliminación local")).clicked(){remove=Some(email.clone());}
+                            if ui.button("Cancelar").clicked(){self.remove_email=None;}
+                        }
+                    }
+                    if look::action(ui,"+ Añadir correo").clicked() {
+                        connect = Some(String::new());
                     }
                     ui.add_space(10.);
                     ui.separator();
@@ -558,6 +581,19 @@ impl Brisa {
             }
             _ => {}
         }
+        if let Some(email)=remove {
+            self.remove_email=None;
+            match account::remove_local(&self.db,&email) {
+                Ok(has)=>{
+                    self.has_account=has;
+                    self.mail=Default::default();
+                    self.scheduler.status.remove(&email);
+                    self.notice="Cuenta eliminada del equipo".into();
+                    if !has { connect=Some(String::new()); }
+                }
+                Err(e)=>self.notice=format!("No se pudo eliminar: {e}"),
+            }
+        }
         if let Some(email) = connect {
             let mut setup = setup::Setup::default();
             setup.email = email;
@@ -668,7 +704,7 @@ impl eframe::App for Brisa {
                     self.is_docs = false;
                     self.mail.compose_request = true;
                 }
-                desktop::TrayAction::Refresh => self.scheduler.refresh("*"),
+                desktop::TrayAction::Refresh => self.mail.force_sync=Some("*".into()),
                 desktop::TrayAction::Quit => {
                     self.quit_requested = true;
                     match self.flush() {
@@ -712,6 +748,9 @@ impl eframe::App for Brisa {
             }
         }
         if let Some(me) = self.mail.force_sync.take() {
+            if me=="*" {
+                if let Err(e)=self.db.execute("UPDATE mail_outbox SET next_try='' WHERE state='error'",[]) {self.notice=e.to_string();}
+            }
             self.scheduler.refresh(&me);
         }
         if self.scheduler.tick(ctx, &self.db, &self.path) {
@@ -891,6 +930,7 @@ fn main() -> Result<()> {
                 mail: Default::default(),
                 docs: Default::default(),
                 is_docs: false,
+                remove_email: None,
                 settings_open: false,
                 search: String::new(),
                 notice: if restored {

@@ -1,4 +1,4 @@
-BRISA 1.6.1  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.2  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -51,7 +51,7 @@ Brisa descubre las carpetas del servidor y sincroniza en ambos sentidos al conec
 
 Leer el correo con formato
 --------------------------
-Brisa conserva las versiones HTML y de texto al recibir o importar mensajes. Cambia entre «Con formato» y «Texto plano». El visor interpreta estilos comunes, botones e imágenes JPEG y PNG. Los diseños de varias columnas se apilan y algunos estilos se simplifican. Las imágenes externas solo se solicitan al pulsar «Cargar imágenes externas». El servidor de imágenes puede registrar la apertura. Comprueba el dominio de los enlaces antes de abrirlos.
+Brisa conserva las versiones HTML y de texto al recibir o importar mensajes. Cambia entre «Con formato» y «Texto plano». El visor interpreta estilos comunes, botones e imágenes JPEG y PNG. Los diseños de varias columnas se apilan y algunos estilos se simplifican. Las imágenes externas se cargan al abrir el correo salvo que desactives la opción en Configuración. El servidor de imágenes puede registrar la apertura. Comprueba el dominio de los enlaces antes de abrirlos.
 
 Si instalaste una versión anterior, conecta la cuenta, abre un mensaje y pulsa «Recuperar formato original». Brisa solo añade el HTML si encuentra una coincidencia inequívoca en INBOX. Si el original ya no está disponible o solo incluía texto, se conserva la vista de texto.
 
@@ -65,7 +65,7 @@ Redacta con Para/CC/CCO, responder, responder a todos y reenviar, firma, nombre 
 
 Ajustes de correo controla notificaciones, icono en la bandeja con contador, cerrar a la bandeja, hilos, bandeja unificada por defecto, segundos para deshacer envío, firma, reglas, plantillas, contactos, remitentes de confianza, carpetas del servidor y búsquedas guardadas. Atajos: C redactar, J/K navegar, Enter abrir, E archivar, U leído/no leído, S destacar, R responder, A responder a todos, F reenviar, Supr papelera, Ctrl+K buscar. En Linux la bandeja usa StatusNotifierItem mediante D-Bus; cuando no existe un panel compatible, cerrar la ventana sale normalmente. El llavero requiere Secret Service (GNOME Keyring o KWallet).
 
-Seguridad: Brisa avisa de fallos SPF/DKIM/DMARC, Reply-To en otro dominio, remitentes que imitan marcas, urgencia con enlaces o adjuntos, punycode y adjuntos peligrosos o con doble extensión. La vista previa segura muestra imágenes, texto, contenido ZIP y EML sin ejecutar el adjunto, con su SHA-256. Solo los remitentes de confianza que marques cargan imágenes externas automáticamente. Puedes exportar un mensaje como .eml. No hay PGP.
+Seguridad: Brisa avisa de fallos SPF/DKIM/DMARC, Reply-To en otro dominio, remitentes que imitan marcas, urgencia con enlaces o adjuntos, punycode y adjuntos peligrosos o con doble extensión. La vista previa segura muestra imágenes, texto, contenido ZIP y EML sin ejecutar el adjunto, con su SHA-256. Los remitentes de confianza mantienen su excepción si desactivas las imágenes externas. Puedes exportar un mensaje como .eml. No hay PGP.
 
 Configuración
 -------------
@@ -96,3 +96,7 @@ Página y secciones: tamaño A4/A5/Carta/Oficio, orientación, márgenes en mm, 
 Biblioteca: carpetas, etiquetas, búsqueda en todo el texto, ordenación, propiedades, duplicar, plantillas personalizadas, selección y exportación múltiple, y borrado permanente confirmado desde la papelera. Corrector con diccionario personal global y gramática básica.
 
 Formatos: exporta e importa DOCX, ODT y Markdown además de PDF, HTML y TXT. El PDF incrusta las fuentes TrueType usadas con texto buscable y enlaces externos; puede crecer al llevar la fuente completa. DOCX conserva página/secciones, encabezado/pie, enlaces, notas, comentarios, cambios y tablas combinadas con aproximaciones al importar. ODT y Markdown conservan estructura y contenido, no toda la configuración ni comentarios/referencias. Conserva siempre los originales importados.
+
+Actualizar todo (Ctrl+R) reintenta cambios y sincroniza todas las cuentas conectadas. Si falla un cambio se conserva el error. La recuperación de formato antiguo requiere el original HTML en el servidor.
+Configuración > Gestionar cuentas permite eliminar los datos de una cuenta en este equipo. Los documentos se conservan.
+Documentos refresca la lista local automáticamente. Vaciar papelera elimina los documentos que contiene y sus historiales tras confirmar.

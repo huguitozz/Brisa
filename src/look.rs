@@ -76,7 +76,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(8., 7.);
         s.spacing.button_padding = vec2(10., 6.);
-        s.spacing.interact_size.y = 30.;
+        s.animation_time=0.18;
+        s.spacing.interact_size.y = 32.;
         s.text_styles
             .insert(egui::TextStyle::Small, egui::FontId::proportional(13.));
         for style in [egui::TextStyle::Button, egui::TextStyle::Body] {
@@ -96,14 +97,15 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         v.widgets.inactive.weak_bg_fill =
             choose(C::from_rgb(227, 235, 249), C::from_rgb(39, 51, 74));
         v.widgets.hovered.weak_bg_fill = hover();
-        v.widgets.hovered.bg_stroke.color = accent();
+        v.widgets.hovered.expansion=1.5;
+        v.widgets.hovered.bg_stroke=egui::Stroke::new(1.,accent());
         v.widgets.active.bg_stroke.color = accent();
         v.selection.bg_fill = soft();
         v.selection.stroke.color = accent();
         v.hyperlink_color = accent();
-        v.widgets.inactive.corner_radius = 8.into();
-        v.widgets.hovered.corner_radius = 8.into();
-        v.widgets.active.corner_radius = 8.into();
+        v.widgets.inactive.corner_radius = 12.into();
+        v.widgets.hovered.corner_radius = 12.into();
+        v.widgets.active.corner_radius = 12.into();
     });
 }
 pub fn saved(db: &Connection) -> bool {
@@ -245,4 +247,14 @@ pub fn folder(p: &egui::Painter, c: egui::Pos2, kind: usize, color: C) {
             }
         }
     }
+}
+
+pub fn action(ui:&mut egui::Ui,title:&str)->egui::Response {
+    let key=ui.next_auto_id().with("brisa-hover");
+    let over=ui.data(|d|d.get_temp::<bool>(key).unwrap_or(false));
+    let t=ui.ctx().animate_bool_with_time(key,over,0.16);
+    let fill=crate::mix(C::from_rgb(35,87,193)..=C::from_rgb(17,113,139),t);
+    let r=ui.add(egui::Button::new(egui::RichText::new(title).strong().color(C::WHITE)).fill(fill).corner_radius(15.));
+    if over!=r.hovered(){ui.data_mut(|d|d.insert_temp(key,r.hovered()));ui.ctx().request_repaint();}
+    r
 }
