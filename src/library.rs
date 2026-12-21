@@ -1,0 +1,753 @@
+use crate::look;
+// Galería, archivos, versiones y autoguardado del editor nativo.
+use crate::{api, editor::Editor};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use eframe::egui::{self, Color32, RichText, Ui, pos2, vec2};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+const BLUE: Color32 = Color32::from_rgb(36, 92, 229);
+const TEMPLATES: [(&str, &str); 4] = [
+    ("En blanco", ""),
+    (
+        "Apuntes",
+        "<h1>Apuntes de clase</h1><p>Asignatura · Fecha</p><h2>Ideas principales</h2><p>1. Primer concepto</p><p>2. Segundo concepto</p><h2>Preguntas</h2><p>¿Qué me queda por entender?</p>",
+    ),
+    (
+        "Proyecto",
+        "<h1>Plan de proyecto</h1><p>Autor · Fecha</p><h2>Objetivo</h2><p>Describe el resultado que quieres conseguir.</p><h2>Pasos</h2><p>1. Investigación</p><p>2. Desarrollo</p><p>3. Revisión</p>",
+    ),
+    (
+        "Reunión",
+        "<h1>Acta de reunión</h1><p>Fecha · Participantes</p><h2>Temas tratados</h2><p>Primer punto</p><h2>Acuerdos</h2><p>Decisión, responsable y fecha de entrega.</p>",
+    ),
+];
+
+#[derive(Default)]
+pub struct Library {
+    list: Option<Vec<Value>>,
+    filter: usize,
+    open: Option<Open>,
+}
+fn complex_html(s: &str) -> bool {
+    regex::Regex::new(r"(?i)<(?:img|table|a|video|svg|iframe)\b")
+        .unwrap()
+        .is_match(s)
+}
+struct Open {
+    protect: bool,
+    id: i64,
+    rev: i64,
+    title: String,
+    editor: Editor,
+    dirty: bool,
+    due: Option<Instant>,
+    history: Option<Vec<Value>>,
+}
+fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+fn timestamp(v: &Value) -> String {
+    chrono::DateTime::parse_from_rfc3339(field(v, "updated"))
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%d/%m/%Y · %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+fn panel() -> egui::Frame {
+    egui::Frame::new()
+        .fill(look::panel())
+        .inner_margin(12)
+        .corner_radius(12)
+}
+fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+        .fill(BLUE)
+        .corner_radius(8)
+        .min_size(vec2(96., 32.))
+}
+fn get_array(db: &Connection, path: &str) -> Result<Vec<Value>> {
+    match api(db, path, None)? {
+        Value::Array(values) => Ok(values),
+        _ => anyhow::bail!("No se pudo leer la lista de documentos"),
+    }
+}
+fn file_title(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .take(50)
+        .map(|c| {
+            if c.is_alphanumeric() || " ._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches([' ', '.']);
+    if safe.is_empty() {
+        "Documento".into()
+    } else {
+        safe.into()
+    }
+}
+impl Open {
+    fn new(doc: Value) -> Result<Self> {
+        Ok(Self {
+            id: doc["id"].as_i64().context("Documento incorrecto")?,
+            rev: doc["rev"].as_i64().context("Falta la versión")?,
+            title: field(&doc, "title").into(),
+            editor: Editor::new(field(&doc, "html")),
+            protect: complex_html(field(&doc, "html")),
+            dirty: false,
+            due: None,
+            history: None,
+        })
+    }
+    fn save(&mut self, db: &Connection) -> Result<()> {
+        if self.dirty {
+            self.due = None;
+            if self.protect {
+                let name = format!("Copia editable de {}", self.title);
+                let copy = api(
+                    db,
+                    "/api/docs",
+                    Some(json!({"title":name,"html":self.editor.safe_html()})),
+                )?;
+                self.id = copy["id"].as_i64().context("Falta ID")?;
+                self.rev = copy["rev"].as_i64().context("Falta versión")?;
+                self.title = field(&copy, "title").into();
+                self.protect = false;
+                self.dirty = false;
+                self.history = None;
+                return Ok(());
+            }
+            let saved = api(
+                db,
+                "/api/docs",
+                Some(
+                    json!({"id":self.id,"rev":self.rev,"html":self.editor.html(),"title":self.title}),
+                ),
+            )?;
+            self.rev = saved["rev"].as_i64().context("Falta la versión guardada")?;
+            self.title = field(&saved, "title").into();
+            self.dirty = false;
+        }
+        Ok(())
+    }
+    fn export(&mut self, db: &Connection, ext: &str, notice: &mut String) -> Result<()> {
+        let name = format!("{}.{}", file_title(&self.title), ext);
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("Exportar documento")
+            .add_filter(ext, &[ext])
+            .set_file_name(name)
+            .save_file()
+        else {
+            return Ok(());
+        };
+        if path.extension().is_none() {
+            path.set_extension(ext);
+            ensure!(
+                !path.exists(),
+                "El archivo ya existe. Escribe su nombre con la extensión para sustituirlo."
+            );
+        }
+        ensure!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
+            "El destino debe tener la extensión .{ext}."
+        );
+        let bytes=match ext {
+            "pdf"=>crate::pdf::export(&self.editor.text())?,
+            "docx"=>{let out=api(db,"/api/docx",Some(json!({"html":self.editor.html()})))?;
+                B64.decode(out["data"].as_str().context("Conversión DOCX fallida")?)?},
+            "html"=>format!(r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{}</title><style>body{{margin:5% auto;padding:1rem;max-width:740px;font:16px/1.5 Arial;color:#19253d;overflow-wrap:anywhere}}</style><body>{}</body></html>"#,html_escape::encode_text(&self.title),self.editor.safe_html()).into_bytes(),
+            _=>self.editor.text().as_bytes().to_vec()
+        };
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("Carpeta no válida")?)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)?;
+        *notice = format!("Exportado a {}", path.display());
+        Ok(())
+    }
+    fn page(&mut self, ui: &mut Ui, db: &Connection, notice: &mut String) -> Result<bool> {
+        let mut back = false;
+        let mut save = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        let mut versions = false;
+        let mut copy = false;
+        let mut export = None;
+        let mut changed = false;
+        panel().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                back = ui.button("Volver").clicked();
+                let width = (ui.available_width() - 350.).clamp(150., 470.);
+                changed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.title)
+                            .desired_width(width)
+                            .char_limit(300)
+                            .hint_text("Documento sin título")
+                            .font(egui::TextStyle::Heading),
+                    )
+                    .changed();
+                ui.label(
+                    RichText::new(if self.dirty {
+                        "Sin guardar"
+                    } else {
+                        "Guardado"
+                    })
+                    .small()
+                    .color(look::muted()),
+                );
+                save |= ui.button("Guardar").on_hover_text("Ctrl + S").clicked();
+                if self.dirty && self.due.is_none() {
+                    copy = ui.button("Guardar como copia").clicked();
+                }
+                versions = ui.button("Historial").clicked();
+                ui.menu_button("Exportar", |ui| {
+                    for (ext, label) in [
+                        ("docx", "Word (.docx) · básico"),
+                        ("pdf", "PDF (.pdf) · texto"),
+                        ("html", "Página web (.html)"),
+                        ("txt", "Texto plano (.txt)"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            export = Some(ext);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(6.);
+        if self.protect {
+            ui.label("Este documento contiene elementos que el editor simplifica. Al modificarlo se guardará una copia editable y se conservará el original.");
+        }
+        changed |= self.editor.show(ui);
+        if changed {
+            self.dirty = true;
+            self.due = Some(Instant::now() + Duration::from_millis(650));
+        }
+        if copy {
+            let title = format!("Copia de {}", self.title);
+            let fresh = api(
+                db,
+                "/api/docs",
+                Some(json!({"title":title,"html":self.editor.html()})),
+            )?;
+            *self = Self::new(fresh)?;
+            *notice = "Copia guardada. El original se ha conservado.".into();
+        }
+        if let Some(ext) = export {
+            self.export(db, ext, notice)?;
+        }
+        if let Some(due) = self.due {
+            let delay = due.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                save = true
+            } else {
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
+        if save || versions || back {
+            self.save(db)?;
+        }
+        if back {
+            return Ok(true);
+        }
+        if versions {
+            self.history = Some(get_array(db, &format!("/api/history/{}", self.id))?);
+        }
+        if let Some(history) = &self.history {
+            let mut active = true;
+            let mut restored = None;
+            egui::Window::new("Historial de versiones")
+                .open(&mut active)
+                .default_width(430.)
+                .resizable(true)
+                .show(ui.ctx(), |ui| {
+                    if history.is_empty() {
+                        ui.label("Aún no hay versiones anteriores.");
+                    } else {
+                        ui.label("Al restaurar se conserva la versión actual en el historial.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(380.)
+                        .show(ui, |ui| {
+                            for (i, v) in history.iter().enumerate() {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Versión {} · {}",
+                                        v["rev"],
+                                        timestamp(v)
+                                    ))
+                                    .strong(),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Restaurar").clicked() {
+                                        restored = Some(i);
+                                    }
+                                    ui.add(egui::Label::new(field(v, "title")).truncate());
+                                });
+                            }
+                        });
+                });
+            if let Some(i) = restored {
+                self.save(db)?;
+                let v = &self.history.as_ref().unwrap()[i];
+                self.title = field(v, "title").into();
+                self.editor = Editor::new(field(v, "html"));
+                self.protect = complex_html(field(v, "html"));
+                self.dirty = true;
+                self.history = None;
+                self.save(db)?;
+                *notice = "Versión restaurada".into();
+            } else if !active {
+                self.history = None;
+            }
+        }
+        Ok(false)
+    }
+}
+
+enum Action {
+    New(usize),
+    Import,
+    Read(i64),
+    Duplicate(i64),
+    Patch(Value),
+    Refresh,
+}
+impl Library {
+    pub fn flush(&mut self, db: &Connection) -> Result<()> {
+        if let Some(open) = &mut self.open {
+            open.save(db)?;
+        }
+        self.list = None;
+        Ok(())
+    }
+    fn create(&mut self, db: &Connection, name: &str, html: &str) -> Result<()> {
+        let doc = api(db, "/api/docs", Some(json!({"title":name,"html":html})))?;
+        self.open = Some(Open::new(doc)?);
+        self.list = None;
+        Ok(())
+    }
+    fn import(&mut self, db: &Connection) -> Result<()> {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Importar documento")
+            .add_filter("Documentos", &["txt", "html", "htm", "docx"])
+            .pick_file()
+        else {
+            return Ok(());
+        };
+        ensure!(
+            fs::metadata(&path)?.len() <= 10 * 1024 * 1024,
+            "El archivo supera los 10 MB"
+        );
+        let name = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Importado");
+        let ext = path
+            .extension()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let html = match ext.as_str() {
+            "docx" => {
+                let data = B64.encode(fs::read(&path)?);
+                let out = api(db, "/api/docx", Some(json!({"data":data})))?;
+                out["html"]
+                    .as_str()
+                    .context("Conversión DOCX fallida")?
+                    .to_owned()
+            }
+            "html" | "htm" => Editor::new(&fs::read_to_string(&path)?).safe_html(),
+            "txt" => fs::read_to_string(&path)?
+                .split('\n')
+                .map(|s| {
+                    format!(
+                        "<p>{}</p>",
+                        html_escape::encode_text(s.trim_end_matches('\r'))
+                    )
+                })
+                .collect(),
+            _ => anyhow::bail!("Selecciona un documento DOCX, HTML o TXT."),
+        };
+        self.create(db, name, &html)
+    }
+    fn gallery(&mut self, ui: &mut Ui, db: &Connection, search: &str) -> Result<()> {
+        if self.list.is_none() {
+            self.list = Some(get_array(db, "/api/docs")?);
+        }
+        let mut action = None;
+        let query = search.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("doc_gallery")
+            .show(ui, |ui| {
+                let margin = ((ui.available_width() - 1020.) * 0.5).max(10.);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(margin);
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - margin).max(200.));
+                        ui.add_space(20.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading("Crear un documento");
+                            ui.add_space(12.);
+                            if ui
+                                .add(primary("Importar"))
+                                .on_hover_text("DOCX, HTML o TXT")
+                                .clicked()
+                            {
+                                action = Some(Action::Import);
+                            }
+                        });
+                        ui.add_space(12.);
+                        let cols = if ui.available_width() < 600. { 2 } else { 4 };
+                        let w = (ui.available_width() + ui.spacing().item_spacing.x) / cols as f32
+                            - ui.spacing().item_spacing.x
+                            - 1.;
+                        for row in 0..4 / cols {
+                            ui.horizontal(|ui| {
+                                for i in row * cols..(row + 1) * cols {
+                                    if card(ui, i, w) {
+                                        action = Some(Action::New(i));
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(20.);
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, label) in
+                                ["Recientes", "Destacados", "Papelera"].iter().enumerate()
+                            {
+                                ui.selectable_value(&mut self.filter, i, *label);
+                            }
+                            if ui.small_button("Actualizar").clicked() {
+                                action = Some(Action::Refresh);
+                            }
+                        });
+                        ui.add_space(8.);
+                        panel().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut count = 0;
+                            for item in self.list.iter().flatten() {
+                                let trash = item["trash"] == true;
+                                let star = item["starred"] == true;
+                                if trash != (self.filter == 2) || self.filter == 1 && !star {
+                                    continue;
+                                }
+                                let title = field(item, "title");
+                                let preview = field(item, "preview");
+                                if !query.is_empty()
+                                    && !title.to_lowercase().contains(&query)
+                                    && !preview.to_lowercase().contains(&query)
+                                {
+                                    continue;
+                                }
+                                let Some(id) = item["id"].as_i64() else {
+                                    continue;
+                                };
+                                if count > 0 {
+                                    ui.separator();
+                                }
+                                count += 1;
+                                ui.push_id(id, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let roomy = ui.available_width() > 660.;
+                                        let width = (ui.available_width()
+                                            - if roomy { 340. } else { 120. })
+                                        .max(85.);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(width);
+                                            let label = RichText::new(title)
+                                                .strong()
+                                                .color(look::ink())
+                                                .size(16.);
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(label)
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Read(id));
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(if preview.is_empty() {
+                                                        "Documento vacío"
+                                                    } else {
+                                                        preview
+                                                    })
+                                                    .small()
+                                                    .color(look::muted()),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        if roomy {
+                                            ui.label(
+                                                RichText::new(timestamp(item))
+                                                    .small()
+                                                    .color(look::muted()),
+                                            );
+                                        }
+                                        if trash {
+                                            if ui.button("Restaurar").clicked() {
+                                                action = Some(Action::Patch(
+                                                    json!({"id":id,"trash":false}),
+                                                ));
+                                            }
+                                        } else {
+                                            if ui
+                                                .selectable_label(
+                                                    star,
+                                                    if star { "Destacado" } else { "Destacar" },
+                                                )
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Patch(
+                                                    json!({"id":id,"starred":!star}),
+                                                ));
+                                            }
+                                            ui.menu_button("···", |ui| {
+                                                if ui.button("Abrir").clicked() {
+                                                    action = Some(Action::Read(id));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Duplicar").clicked() {
+                                                    action = Some(Action::Duplicate(id));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Mover a la papelera").clicked() {
+                                                    action = Some(Action::Patch(
+                                                        json!({"id":id,"trash":true}),
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                            if count == 0 {
+                                ui.add_space(16.);
+                                ui.label(if !query.is_empty() {
+                                    "No hay coincidencias."
+                                } else {
+                                    [
+                                        "Crea tu primer documento o importa un archivo.",
+                                        "Pulsa Destacar para añadir documentos aquí.",
+                                        "La papelera está vacía.",
+                                    ][self.filter]
+                                });
+                                ui.add_space(16.);
+                            }
+                        });
+                        ui.add_space(24.);
+                    });
+                });
+            });
+        match action {
+            Some(Action::Import) => self.import(db)?,
+            Some(Action::New(i)) => {
+                let (name, html) = TEMPLATES[i];
+                self.create(
+                    db,
+                    if i == 0 {
+                        "Documento sin título"
+                    } else {
+                        name
+                    },
+                    html,
+                )?;
+            }
+            Some(Action::Read(id)) => {
+                self.open = Some(Open::new(api(db, &format!("/api/docs/{id}"), None)?)?)
+            }
+            Some(Action::Duplicate(id)) => {
+                let doc = api(db, &format!("/api/docs/{id}"), None)?;
+                self.create(
+                    db,
+                    &format!("Copia de {}", field(&doc, "title")),
+                    field(&doc, "html"),
+                )?;
+            }
+            Some(Action::Patch(data)) => {
+                api(db, "/api/docs", Some(data))?;
+                self.list = None;
+            }
+            Some(Action::Refresh) => self.list = None,
+            None => return Ok(()),
+        }
+        ui.ctx().request_repaint();
+        Ok(())
+    }
+    pub fn show(&mut self, ui: &mut Ui, db: &Connection, search: &str, notice: &mut String) {
+        crate::transition(ui, (self.open.is_some(),));
+        let result = if let Some(open) = &mut self.open {
+            match open.page(ui, db, notice) {
+                Ok(true) => {
+                    self.open = None;
+                    self.list = None;
+                    ui.ctx().request_repaint();
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.gallery(ui, db, search)
+        };
+        if let Err(e) = result {
+            *notice = format!("Documentos · {e}");
+        }
+    }
+}
+fn card(ui: &mut Ui, i: usize, w: f32) -> bool {
+    let (r, response) = ui.allocate_exact_size(vec2(w, 126.), egui::Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), 0.16);
+    let r = r.translate(vec2(0., -hover * 4.));
+    let p = ui.painter();
+    let accent = [
+        BLUE,
+        BLUE,
+        Color32::from_rgb(0, 125, 94),
+        Color32::from_rgb(175, 77, 21),
+    ][i];
+    p.rect_filled(
+        r,
+        12.,
+        if response.hovered() {
+            accent
+        } else {
+            look::panel()
+        },
+    );
+    let bg = [
+        look::choose(
+            Color32::from_rgb(242, 246, 255),
+            Color32::from_rgb(31, 44, 67),
+        ),
+        look::choose(
+            Color32::from_rgb(222, 232, 255),
+            Color32::from_rgb(34, 57, 99),
+        ),
+        look::choose(
+            Color32::from_rgb(215, 244, 235),
+            Color32::from_rgb(22, 65, 66),
+        ),
+        look::choose(
+            Color32::from_rgb(255, 230, 207),
+            Color32::from_rgb(81, 53, 43),
+        ),
+    ][i];
+    let top = egui::Rect::from_min_max(r.min + vec2(2., 2.), r.max - vec2(2., 36.));
+    p.rect_filled(top, 10., bg);
+    let mid = top.center();
+    if i == 0 {
+        for offset in [vec2(13., 0.), vec2(0., 13.)] {
+            p.line_segment([mid - offset, mid + offset], (2.5, look::accent()));
+        }
+    } else {
+        let paper =
+            egui::Rect::from_center_size(mid + vec2(0., 8.), vec2((w * 0.66).min(118.), 72.));
+        p.rect_filled(paper, 4., Color32::WHITE);
+        for (n, scale) in [0.55, 0.92, 0.76, 0.85].iter().enumerate() {
+            let start = paper.min + vec2(10., 15. + n as f32 * 12.);
+            p.rect_filled(
+                egui::Rect::from_min_size(
+                    start,
+                    vec2((paper.width() - 20.) * scale, if n == 0 { 5. } else { 3. }),
+                ),
+                1.,
+                if n == 0 {
+                    accent
+                } else {
+                    Color32::from_rgb(214, 221, 235)
+                },
+            );
+        }
+    }
+    p.text(
+        pos2(r.center().x, r.bottom() - 18.),
+        egui::Align2::CENTER_CENTER,
+        TEMPLATES[i].0,
+        egui::FontId::proportional(15.),
+        if response.hovered() {
+            Color32::WHITE
+        } else {
+            look::ink()
+        },
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+#[test]
+fn autosave_and_conflict() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    crate::docs::init(&db)?;
+    let mut lib = Library::default();
+    lib.create(&db, "Original", "<p>Texto</p>")?;
+    let open = lib.open.as_mut().unwrap();
+    open.title = "Revisión".into();
+    open.dirty = true;
+    lib.flush(&db)?;
+    let stored = api(&db, "/api/docs/1", None)?;
+    assert_eq!(stored["title"], "Revisión");
+    assert_eq!(stored["rev"], 2);
+    api(
+        &db,
+        "/api/docs",
+        Some(json!({"id":1,"rev":2,"title":"Modificación externa"})),
+    )?;
+    let open = lib.open.as_mut().unwrap();
+    open.dirty = true;
+    open.title = "Modificación local".into();
+    assert!(lib.flush(&db).is_err());
+    assert!(lib.open.unwrap().dirty);
+    assert_eq!(
+        api(&db, "/api/docs/1", None)?["title"],
+        "Modificación externa"
+    );
+    Ok(())
+}
+
+#[test]
+fn preserva_original_complejo() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    crate::docs::init(&db)?;
+    let mut lib = Library::default();
+    let original = "<p>Hola</p><table><tr><td>Texto</td></tr></table>";
+    lib.create(&db, "Original", original)?;
+    let open = lib.open.as_mut().unwrap();
+    open.dirty = true;
+    open.editor = Editor::new("<p>Modificado</p>");
+    lib.flush(&db)?;
+    assert_eq!(api(&db, "/api/docs/1", None)?["html"], original);
+    assert!(
+        api(&db, "/api/docs/2", None)?["html"]
+            .as_str()
+            .unwrap()
+            .contains("Modificado")
+    );
+    Ok(())
+}

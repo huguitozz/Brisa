@@ -1,0 +1,230 @@
+use eframe::egui::{self, Color32 as C, vec2};
+use rusqlite::Connection;
+use std::cell::Cell;
+thread_local! {static DARK:Cell<bool>=const{Cell::new(false)};}
+pub fn dark() -> bool {
+    DARK.get()
+}
+pub fn choose(day: C, night: C) -> C {
+    if dark() { night } else { day }
+}
+pub fn bg() -> C {
+    choose(C::from_rgb(241, 245, 251), C::from_rgb(14, 20, 34))
+}
+pub fn panel() -> C {
+    choose(C::WHITE, C::from_rgb(25, 34, 52))
+}
+pub fn ink() -> C {
+    choose(C::from_rgb(24, 36, 61), C::from_rgb(235, 241, 253))
+}
+pub fn muted() -> C {
+    choose(C::from_rgb(82, 99, 128), C::from_rgb(168, 185, 211))
+}
+pub fn accent() -> C {
+    choose(crate::BLUE, C::from_rgb(133, 187, 255))
+}
+pub fn soft() -> C {
+    choose(C::from_rgb(219, 232, 255), C::from_rgb(37, 64, 104))
+}
+pub fn hover() -> C {
+    choose(C::from_rgb(230, 239, 254), C::from_rgb(41, 54, 79))
+}
+pub fn line() -> C {
+    choose(C::from_rgb(221, 230, 242), C::from_rgb(49, 62, 86))
+}
+pub fn text(c: C) -> C {
+    if !dark() {
+        return c;
+    }
+    if c == crate::INK {
+        return ink();
+    }
+    if c.r() as u16 + c.g() as u16 + (c.b() as u16) < 430 {
+        crate::mix(c..=C::WHITE, 0.42)
+    } else {
+        c
+    }
+}
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    DARK.set(dark);
+    ctx.set_theme(if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    ctx.set_visuals(if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    });
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = vec2(8., 7.);
+        s.spacing.button_padding = vec2(10., 6.);
+        s.spacing.interact_size.y = 30.;
+        for style in [egui::TextStyle::Button, egui::TextStyle::Body] {
+            s.text_styles.insert(style, egui::FontId::proportional(15.));
+        }
+        s.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(21., egui::FontFamily::Name("Bold".into())),
+        );
+        let v = &mut s.visuals;
+        v.panel_fill = bg();
+        v.window_fill = panel();
+        v.extreme_bg_color = choose(C::from_rgb(249, 251, 255), C::from_rgb(17, 25, 42));
+        v.widgets.noninteractive.bg_stroke.color = line();
+        v.widgets.noninteractive.fg_stroke.color = ink();
+        v.widgets.inactive.fg_stroke.color = ink();
+        v.widgets.inactive.weak_bg_fill =
+            choose(C::from_rgb(227, 235, 249), C::from_rgb(39, 51, 74));
+        v.widgets.hovered.weak_bg_fill = hover();
+        v.widgets.hovered.bg_stroke.color = accent();
+        v.widgets.active.bg_stroke.color = accent();
+        v.selection.bg_fill = soft();
+        v.selection.stroke.color = accent();
+        v.hyperlink_color = accent();
+        v.widgets.inactive.corner_radius = 8.into();
+        v.widgets.hovered.corner_radius = 8.into();
+        v.widgets.active.corner_radius = 8.into();
+    });
+}
+pub fn saved(db: &Connection) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM brisa_flags WHERE name='dark')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+pub fn switch(ui: &mut egui::Ui, db: &Connection) {
+    let name = if dark() { "Modo claro" } else { "Modo oscuro" };
+    let (r, resp) = ui.allocate_exact_size(vec2(133., 36.), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, 10, if resp.hovered() { hover() } else { panel() });
+    let c = r.left_center() + vec2(19., 0.);
+    if dark() {
+        p.circle_filled(c, 4.7, C::from_rgb(255, 201, 91));
+        for i in 0..8 {
+            let d = egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+            p.line_segment([c + d * 7., c + d * 9.], (1.6, C::from_rgb(255, 201, 91)));
+        }
+    } else {
+        p.circle_filled(c, 8., crate::BLUE);
+        p.circle_filled(
+            c + vec2(3.8, -3.5),
+            7.,
+            if resp.hovered() { hover() } else { panel() },
+        );
+    }
+    p.text(
+        c + vec2(16., 0.),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(14.),
+        ink(),
+    );
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        let next = !dark();
+        let sql = if next {
+            "INSERT OR IGNORE INTO brisa_flags VALUES('dark')"
+        } else {
+            "DELETE FROM brisa_flags WHERE name='dark'"
+        };
+        if db.execute(sql, []).is_ok() {
+            apply(ui.ctx(), next);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+pub fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/brisa.png")).expect("Logo de Brisa")
+}
+pub fn logo(ui: &mut egui::Ui, size: f32) {
+    let id = egui::Id::new("brisa_logo");
+    let tex = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let image = icon();
+            let t = ui.ctx().load_texture(
+                "Brisa",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+            t
+        });
+    ui.image((tex.id(), vec2(size, size)));
+}
+
+pub fn folder(p: &egui::Painter, c: egui::Pos2, kind: usize, color: C) {
+    let point = |x, y| c + vec2(x, y);
+    let path = |pts: &[(f32, f32)]| {
+        p.add(egui::Shape::line(
+            pts.iter().map(|&(x, y)| point(x, y)).collect(),
+            egui::Stroke::new(1.55, color),
+        ));
+    };
+    match kind {
+        0 => {
+            path(&[
+                (-8., 0.),
+                (-5., -6.),
+                (5., -6.),
+                (8., 0.),
+                (8., 6.),
+                (-8., 6.),
+                (-8., 0.),
+                (-3., 0.),
+                (-2., 2.),
+                (2., 2.),
+                (3., 0.),
+                (8., 0.),
+            ]);
+        }
+        1 => {
+            let star: Vec<_> = (0..=10)
+                .map(|i| {
+                    c + egui::Vec2::angled((i as f32 * 0.2 - 0.5) * std::f32::consts::PI)
+                        * if i % 2 == 0 { 8. } else { 4. }
+                })
+                .collect();
+            p.add(egui::Shape::line(star, egui::Stroke::new(1.5, color)));
+        }
+        2 => {
+            path(&[(-8., -6.), (8., 0.), (-8., 6.), (-5., 0.), (-8., -6.)]);
+            path(&[(-5., 0.), (6., 0.)]);
+        }
+        3 => {
+            path(&[
+                (-5., -8.),
+                (2., -8.),
+                (6., -4.),
+                (6., 8.),
+                (-5., 8.),
+                (-5., -8.),
+            ]);
+            path(&[(-2., 0.), (3., 0.)]);
+            path(&[(-2., 4.), (2., 4.)]);
+        }
+        4 => {
+            path(&[(-7., -3.), (-7., 7.), (7., 7.), (7., -3.)]);
+            path(&[(-8., -6.), (8., -6.), (8., -3.), (-8., -3.), (-8., -6.)]);
+            path(&[(-3., 1.), (3., 1.)]);
+        }
+        _ => {
+            path(&[(-6., -4.), (-5., 7.), (5., 7.), (6., -4.)]);
+            path(&[(-8., -4.), (8., -4.)]);
+            path(&[(-3., -7.), (3., -7.)]);
+            for x in [-2., 2.] {
+                path(&[(x, -1.), (x, 4.)]);
+            }
+        }
+    }
+}

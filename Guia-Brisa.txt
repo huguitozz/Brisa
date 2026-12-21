@@ -1,0 +1,61 @@
+BRISA 1.2  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+
+Instalar y actualizar
+---------------------
+En Windows ejecuta Brisa-Instalar-x64.exe. La instalación es para tu usuario. Busca Brisa en Inicio. Puedes quitarla en Configuración > Aplicaciones > Aplicaciones instaladas. El instalador no lleva firma digital.
+
+La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se guarda en %LOCALAPPDATA%\Brisa\datos\brisa.sqlite y se conserva al desinstalar. Guarda una copia desde «Crear copia» antes de cambiar de versión. Las copias y la base contienen el correo y los documentos sin cifrar. Los buzones locales comparten el acceso.
+
+Si usabas la edición portátil, pulsa «Crear copia» en la antigua y ciérrala. Instala Brisa sin abrirla al terminar. Pulsa Win+R, escribe %LOCALAPPDATA% y entra en Brisa\datos. Crea estas dos carpetas si faltan. Copia allí la copia de seguridad con el nombre brisa.sqlite. No sobrescribas datos existentes. Si ya abriste la nueva edición, ciérrala y mueve su carpeta datos a otro sitio antes de restaurar. Conserva el original.
+
+En Debian 13 o Ubuntu 24.04 x64 instala el paquete .deb. En otras distribuciones compatibles con glibc 2.39 y OpenSSL 3, extrae el archivo tar.xz y abre una terminal en la carpeta brisa. Ejecuta ./instalar-linux.sh sin sudo. Para quitarlo usa ./instalar-linux.sh --desinstalar. La carpeta de datos es $XDG_DATA_HOME/brisa o ~/.local/share/brisa. Si vienes de la edición portátil, cierra ambos programas y guarda una copia anterior como brisa.sqlite en esa carpeta sin sobrescribir tus datos.
+
+Primera cuenta
+--------------
+Escribe tu correo y pulsa Continuar. Comprueba el proveedor y el servidor antes de introducir credenciales. Para dominios propios elige el servicio en el desplegable. La detección es local por dominio. No consulta registros DNS para identificar proveedores.
+
+Brisa verifica la bandeja de entrada y SMTP sin enviar mensajes de prueba. Las credenciales y los tokens solo se mantienen en memoria durante la sesión. Al volver a abrir Brisa, pulsa Conectar cuenta para reanudar la conexión. «Usar sin conexión» permite guardar la dirección sin autenticarla. «Buzón local» permite intercambiar mensajes entre perfiles @local. Documentos también funciona sin conexión.
+
+Gmail
+-----
+Activa la verificación en dos pasos en tu cuenta de Google. En https://myaccount.google.com/apppasswords genera una contraseña de aplicación para Brisa. Usa esa clave en la aplicación. Brisa no incluye OAuth de Google. Si la opción no está disponible por las restricciones de la cuenta, no podrás conectarla con este método.
+
+Yahoo Mail y AOL
+----------------
+Yahoo: abre https://login.yahoo.com/account/security y genera una contraseña de aplicación para Brisa.
+AOL: consulta https://help.aol.com/articles/create-and-manage-app-password y genera la contraseña en Seguridad de la cuenta.
+Elige tu proveedor y usa la contraseña generada. Si el proveedor impide crearla, la conexión no está disponible.
+
+Outlook.com, Hotmail, Live y Microsoft 365
+------------------------------------------
+El acceso utiliza OAuth 2.0 y el navegador. El paquete no lleva una aplicación registrada de Microsoft Entra. Necesitas un ID público de cliente de una aplicación de escritorio que controles o que te proporcione tu administrador para Brisa. No pegues secretos de cliente ni tu contraseña de Microsoft en Brisa.
+
+1. En Outlook.com habilita IMAP desde Configuración > Correo > Reenvío e IMAP. En Microsoft 365, pide que comprueben los permisos de IMAP y SMTP AUTH del buzón. Selecciona Microsoft 365 para cuentas de trabajo con dominio propio.
+2. Si tienes permiso para registrar aplicaciones, entra en https://entra.microsoft.com/ y abre Registros de aplicaciones > Nuevo registro. Elige un nombre y admite cuentas de cualquier directorio organizativo y cuentas personales de Microsoft. Si no tienes acceso a un directorio con este permiso necesitarás la ayuda de su administrador.
+3. En Autenticación añade la plataforma Aplicaciones móviles y de escritorio. Configura http://localhost como URI de redirección. Brisa usa un puerto temporal en el equipo para completar la autorización.
+4. En Permisos de API revisa los permisos delegados de Exchange Online IMAP.AccessAsUser.All y SMTP.Send. Brisa solicita también offline_access para renovar la sesión mientras esté abierta. Si tu organización exige consentimiento del administrador, solicítalo.
+5. Copia el ID de aplicación (cliente) de Información general, pégalo en Brisa y pulsa Iniciar sesión con Microsoft. Autoriza la misma dirección en el navegador. Solo se recuerda el ID público tras verificar la conexión. También puedes definir BRISA_MICROSOFT_CLIENT_ID antes de iniciar Brisa.
+Ayuda: https://learn.microsoft.com/entra/identity-platform/scenario-desktop-app-registration
+https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth
+https://support.microsoft.com/es-es/outlook/pop-imap-and-smtp-settings-for-outlook-com
+
+iCloud Mail
+-----------
+Accede a https://account.apple.com/ y entra en Inicio de sesión y seguridad > Contraseñas específicas para apps. Genera una para Brisa. IMAP prueba primero el nombre de usuario y después la dirección completa. SMTP usa la dirección completa.
+https://support.apple.com/es-es/102525
+
+GMX y mail.com
+--------------
+Habilita el acceso POP3/IMAP en los ajustes de correo. Usa las credenciales para clientes externos autorizadas por tu proveedor. En mail.com se requiere Premium para IMAP.
+https://support.gmx.com/pop-imap/imap/server.html
+https://support.mail.com/premium/imap/server.html
+
+Otros dominios
+--------------
+Selecciona Configuración manual y escribe los nombres de servidor que indique tu proveedor, sin prefijos ni rutas. IMAP usa TLS en 993. SMTP admite TLS en 465 o STARTTLS en 587. El usuario es la dirección completa. Se requiere que el servicio admita la autenticación por contraseña para aplicaciones externas.
+
+Sincronización
+--------------
+Brisa consulta la bandeja de entrada automáticamente al conectar y cada dos minutos mientras esté abierta. «Actualizar» fuerza una revisión. El estado aparece bajo la cuenta. Al conectar una cuenta nueva se importan los últimos 100 correos de INBOX, o todos si hay menos. A partir de ahí solo se descargan los nuevos, incluso si llegan más de 100. Las cuentas de versiones anteriores conservan el último identificador procesado. Se omiten mensajes de más de 12 MiB. Se respeta el estado inicial de lectura. El borrado, etiquetado y los cambios de lectura posteriores son locales. No sincroniza carpetas externas ni sube estos cambios al servidor.
+
+El modo claro u oscuro se recuerda. Los mensajes pueden importarse desde EML o MBOX. El editor admite formato básico, historial y exportación DOCX, HTML, TXT y PDF de texto. Conserva los archivos originales, sobre todo si tienen imágenes o tablas.

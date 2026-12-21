@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Brisa
+Comment=Correo y documentos locales
+Exec=brisa
+Icon=brisa
+Terminal=false
+Categories=Office;Email;WordProcessor;
+StartupWMClass=brisa
