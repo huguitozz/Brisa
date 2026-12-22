@@ -444,10 +444,14 @@ pub fn init(db: &Connection) -> Result<()> {
            INSERT INTO mail_fts(mail_fts,rowid,subject,sender,body) VALUES('delete',old.id,old.subject,old.sender,old.body);
            INSERT INTO mail_fts(rowid,subject,sender,body) VALUES(new.id,new.subject,new.sender,new.body);
          END;
-         INSERT INTO mail_fts(rowid,subject,sender,body)
-           SELECT id,subject,sender,body FROM messages
-           WHERE id NOT IN (SELECT rowid FROM mail_fts);",
+         CREATE TABLE IF NOT EXISTS brisa_flags(name TEXT PRIMARY KEY);",
     );
+    // Una tabla FTS con contenido externo enumera también las filas no indexadas.
+    // Reconstruir una sola vez para bases anteriores a la creación del índice.
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='mail_fts') AND NOT EXISTS(SELECT 1 FROM brisa_flags WHERE name='mail_fts_rebuilt_167')",[],|r|r.get::<_,bool>(0))? {
+        db.execute("INSERT INTO mail_fts(mail_fts) VALUES('rebuild')",[])?;
+        db.execute("INSERT OR IGNORE INTO brisa_flags(name) VALUES('mail_fts_rebuilt_167')",[])?;
+    }
     // Las descargas 1.5 guardaban origen y UID en mail_mime. Se convierten
     // en correspondencia remota para no duplicar INBOX al sincronizar carpetas.
     {
@@ -1712,20 +1716,33 @@ pub fn cancel_move(db:&Connection, item:&Value)->Result<()> {
 }
 
 fn update(db: &Connection, me: &str, obj: &Value) -> Result<Value> {
-    if obj["empty_trash"] == true {
-        let owner = obj["owner"].as_str().filter(|owner| !owner.is_empty()).unwrap_or(me);
-        let mut stmt = db.prepare("SELECT id FROM messages WHERE owner=? AND folder='trash'")?;
-        let ids = stmt
-            .query_map([owner], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        for id in ids {
-            if let Some(snapshot) = remote_snapshot(db, id) {
-                enqueue(db, owner, Some(id), "delete", snapshot)?;
+    if let Some(folder)=obj["empty_folder"].as_str(){
+        ensure!(matches!(folder,"spam"|"trash") && obj["owner"]==me,"La cuenta o carpeta ha cambiado.");
+        let ids=obj["ids"].as_array().context("Confirma la lista de mensajes.")?;
+        let mut count=0;
+        for value in ids {
+            let id=value.as_i64().context("Identificador inválido")?;
+            let Some(mut snapshot)=remote_snapshot(db,id) else { continue };
+            let owner=snapshot["owner"].as_str().unwrap_or_default().to_owned();
+            if owner!=me && me!="*" {continue;}
+            let eligible:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND owner=? AND folder=? AND NOT EXISTS(SELECT 1 FROM mail_outbox WHERE message_id=messages.id AND action IN ('move','delete','replace_draft','append_sent')))",params![id,owner,folder],|r|r.get(0))?;
+            if !eligible {continue;}
+            let local=owner.ends_with("@local") || db.query_row("SELECT label='Importado' AND remote_uid IS NULL AND coalesce(remote_folder,'')='' FROM messages WHERE id=?",[id],|r|r.get::<_,bool>(0)).unwrap_or(false);
+            if !local {
+                let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN mail_folders f ON f.owner=m.owner AND f.remote_name=m.remote_folder AND f.uidvalidity=m.remote_uidvalidity WHERE m.id=? AND f.local_folder=? AND m.remote_uid>0)",params![id,folder],|r|r.get(0))?;
+                if !bound {continue;}
             }
-            db.execute("DELETE FROM messages WHERE id=? AND owner=?", params![id, owner])?;
+            if folder=="spam" {
+                if !local {snapshot["target"]=json!("trash");enqueue(db,&owner,Some(id),"move",snapshot)?;}
+                db.execute("UPDATE messages SET folder='trash' WHERE id=? AND owner=?",params![id,owner])?;
+            } else {
+                if !local {snapshot["bulk"]=json!(true);enqueue(db,&owner,Some(id),"delete",snapshot)?;}
+                db.execute("DELETE FROM message_labels WHERE mid=?",[id])?;
+                db.execute("DELETE FROM messages WHERE id=? AND owner=?",params![id,owner])?;
+            }
+            count+=1usize;
         }
-        return Ok(json!({"ok":true}));
+        return Ok(json!({"ok":true,"count":count,"skipped":ids.len()-count}));
     }
     let ids = obj["ids"].as_array().context("Selección no válida.")?;
     let folder = obj["folder"].as_str();
@@ -2640,5 +2657,36 @@ fn separate_accounts_and_remove_local() -> Result<()> {
     assert_eq!(db.query_row("SELECT me FROM active_profile",[],|r|r.get::<_,String>(0))?,"two@example.org");
     assert_eq!(db.query_row("SELECT count(*) FROM mail_mime",[],|r|r.get::<_,i64>(0))?,1);
     assert!(!crate::account::remove_local(&db,"two@example.org")?);
+    Ok(())
+}
+
+#[test]
+fn empty_folder_scoped_snapshot() -> Result<()> {
+    let db=Connection::open_in_memory()?;
+    init(&db)?;
+    db.execute_batch("INSERT INTO messages(id,owner,folder,remote_folder,remote_uid,remote_uidvalidity) VALUES
+        (1,'a','trash','Trash',11,9),(2,'b','trash','Trash',12,9),(3,'a','spam','Spam',13,9),
+        (4,'a','inbox','INBOX',14,9),(5,'a','trash','Trash',15,9),(6,'a','trash','Trash',16,8);
+        INSERT INTO mail_folders(owner,remote_name,local_folder,uidvalidity) VALUES
+        ('a','Trash','trash',9),('b','Trash','trash',9),('a','Spam','spam',9);")?;
+    let result=update(&db,"a",&json!({"owner":"a","empty_folder":"trash","ids":[1,2,3,4,6]}))?;
+    assert_eq!(result["count"],1);
+    assert_eq!(db.query_row("SELECT count(*) FROM messages",[],|r|r.get::<_,i64>(0))?,5);
+    assert!(update(&db,"a",&json!({"owner":"*","empty_folder":"trash","ids":[2]})).is_err());
+    assert_eq!(update(&db,"*",&json!({"owner":"*","empty_folder":"spam","ids":[3]}))?["count"],1);
+    assert_eq!(update(&db,"*",&json!({"owner":"*","empty_folder":"trash","ids":[2,3,5]}))?["count"],2);
+    assert_eq!(db.query_row("SELECT count(*) FROM mail_outbox WHERE action='delete'",[],|r|r.get::<_,i64>(0))?,3);
+    assert_eq!(db.query_row("SELECT folder FROM messages WHERE id=3",[],|r|r.get::<_,String>(0))?,"trash");
+    Ok(())
+}
+
+#[test]
+fn trash_before_search_index() -> Result<()> {
+    let db=Connection::open_in_memory()?;
+    db.execute_batch(r#"CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT,sender TEXT,"to" TEXT,subject TEXT,body TEXT,date TEXT,folder TEXT,starred INTEGER,unread INTEGER,label TEXT);
+    INSERT INTO messages VALUES(1,'a','sender','a','test','legacy','2026','trash',0,0,'Importado');"#)?;
+    init(&db)?;
+    init(&db)?;
+    assert_eq!(update(&db,"a",&json!({"owner":"a","empty_folder":"trash","ids":[1]}))?["count"],1);
     Ok(())
 }

@@ -60,6 +60,10 @@ fn action(ui: &mut Ui, title: &str, width: f32) -> bool {
     );
     response.clicked()
 }
+fn attachment_actions(ui:&mut Ui,f:&Value,cmd:&mut Command){
+    if ui.button("Vista previa").on_hover_text("Vista previa segura").clicked(){*cmd=Command::Preview(id(f));}
+    if look::action(ui,"Guardar").clicked(){*cmd=Command::Download(id(f));}
+}
 fn tag_color(label: &str) -> Color {
     match label {
         "Estudios" => Color::from_rgb(0, 122, 92),
@@ -799,6 +803,7 @@ impl Draft {
 enum Command {
     #[default]
     None,
+    Empty(Value),
     CancelMove(Value),
     Import,
     Sync,
@@ -856,6 +861,7 @@ pub struct Inbox {
     new_label: String,
     mime: Option<Option<String>>,
     plain: bool,
+    empty_request: Option<Value>,
     review_move: Option<Value>,
     attempted_html: Option<i64>,
     recovery: Option<(i64, std::sync::mpsc::Receiver<Option<bool>>)>,
@@ -901,6 +907,18 @@ impl Inbox {
         let post = |path: &str, obj: Value| crate::api(db, path, Some(obj));
         match cmd {
             Command::None => return Ok(()),
+            Command::Empty(request) => {
+                let report=post("/api/update",request.clone())?;
+                let count=report["count"].as_i64().unwrap_or_default();
+                let skipped=report["skipped"].as_i64().unwrap_or_default();
+                *notice=if request["empty_folder"]=="spam" {
+                    format!("Movidos a la papelera: {count}")
+                } else {format!("Eliminados de la papelera local: {count}")};
+                if skipped>0 {notice.push_str(&format!(" · Sin modificar: {skipped}. Sincroniza antes de volver a intentarlo."));}
+                self.force_sync=Some(s(&request["owner"]).to_owned());
+                self.reset();
+                self.cursor_id=None;
+            }
             Command::CancelMove(item) => {
                 crate::mail::cancel_move(db,&item)?;
                 *notice="Reintento cancelado. No se ha borrado ningún correo.".into();
@@ -922,7 +940,7 @@ impl Inbox {
                 self.reset();
             }
             Command::Update(mut fields) => {
-                if !fields["ids"].is_array() && fields["empty_trash"] != true {
+                if !fields["ids"].is_array() {
                     fields["ids"] = if let Some(i) = self.opened {
                         json!([i])
                     } else if !self.checked.is_empty() {
@@ -1285,13 +1303,13 @@ impl Inbox {
         mark_read: bool,
         cmd: &mut Command,
     ) {
-        if ui.button("Archivar").on_hover_text("E").clicked() {
+        if self.opened.is_none() && ui.button("Archivar").on_hover_text("E").clicked() {
             *cmd = Command::Update(json!({"folder":"archive"}))
         }
-        if ui.button("A Recibidos").clicked() {
+        if self.opened.is_none_or(|mid| !arr(&data["messages"]).iter().any(|m|id(m)==mid && (m["folder"]=="trash" || m["folder"]=="spam"))) && ui.button("A Recibidos").clicked() {
             *cmd = Command::Update(json!({"folder":"inbox"}))
         }
-        if ui.button("Spam").clicked() {
+        if self.opened.is_none_or(|mid| !arr(&data["messages"]).iter().any(|m|id(m)==mid && m["folder"]=="spam")) && ui.button("Spam").clicked() {
             *cmd = Command::Update(json!({"folder":"spam"}))
         }
         if ui
@@ -1380,20 +1398,15 @@ impl Inbox {
                 ui.close_menu();
             }
         });
-        if FOLDERS[self.folder].0 == "trash" && self.custom_folder.is_empty() {
+        let trash=self.opened.map(|mid|arr(&data["messages"]).iter().any(|m|id(m)==mid && m["folder"]=="trash")).unwrap_or(FOLDERS[self.folder].0=="trash" && self.custom_folder.is_empty());
+        if trash {
             ui.menu_button("Eliminar para siempre", |ui| {
                 if ui.button("Confirmar eliminación").clicked() {
                     *cmd = Command::Update(json!({"permanent_delete":true}));
                     ui.close_menu();
                 }
             });
-            if ui.button("Vaciar papelera").clicked() {
-                *cmd = Command::Update(json!({
-                    "empty_trash":true,
-                    "owner":if data["me"]=="*" { arr(&data["accounts"]).first().map(|v|s(v)).unwrap_or_default() } else { s(&data["me"]) }
-                }));
-            }
-        } else if ui.button("Papelera").on_hover_text("Supr").clicked() {
+        } else if self.opened.is_none() && ui.button("Papelera").on_hover_text("Supr").clicked() {
             *cmd = Command::Update(json!({"folder":"trash"}))
         }
     }
@@ -1422,10 +1435,46 @@ impl Inbox {
             {
                 *cmd = Command::Update(json!({"ids":[id(m)],"starred":m["starred"]!=true}))
             }
-            self.toolbar(ui, data, labels, m["unread"] == true, cmd);
-            if ui.button("Exportar EML").clicked() {
-                *cmd = Command::Export(id(m));
+            ui.separator();
+            if m["folder"]=="trash" || m["folder"]=="spam" {
+                if ui.button("A Recibidos").clicked(){*cmd=Command::Update(json!({"folder":"inbox"}));}
+            } else if ui.button("Archivar").on_hover_text("E").clicked(){
+                *cmd=Command::Update(json!({"folder":"archive"}));
             }
+            if m["folder"]!="trash" && ui.button("Papelera").on_hover_text("Supr").clicked(){
+                *cmd=Command::Update(json!({"folder":"trash"}));
+            }
+            ui.menu_button(Text::new("•••").strong(),|ui|{
+                ui.set_min_width(188.);
+                self.toolbar(ui,data,labels,m["unread"]==true,cmd);
+                ui.separator();
+                    let sender_email = email_of(s(&m["sender"]));
+                    let trusted = arr(&data["trusted"]).iter().any(|value| {
+                        s(&value["sender"]) == sender_email
+                            && s(&value["owner"]) == s(&m["owner"])
+                            && value["load_images"] == true
+                    });
+                    if trusted {
+                        ui.label(
+                            Text::new("Remitente de confianza")
+                                .small()
+                                .color(look::muted()),
+                        );
+                        if ui.button("Quitar confianza").clicked() {
+                            *cmd = Command::Api(
+                                "/api/trusted".into(),
+                                json!({"owner":s(&m["owner"]),"sender":sender_email,"delete":true}),
+                            );
+                        }
+                    } else if ui.button("Confiar en este remitente").clicked() {
+                        *cmd = Command::Api(
+                            "/api/trusted".into(),
+                            json!({"owner":s(&m["owner"]),"sender":sender_email,"load_images":true}),
+                        );
+                    }
+                if ui.button("Exportar EML").clicked(){*cmd=Command::Export(id(m));}
+                if !matches!(*cmd,Command::None){ui.close_menu();}
+            }).response.on_hover_text("Más acciones");
         });
         ui.separator();
         ScrollArea::vertical()
@@ -1487,30 +1536,6 @@ impl Inbox {
                     );
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let sender_email = email_of(s(&m["sender"]));
-                    let trusted = arr(&data["trusted"]).iter().any(|value| {
-                        s(&value["sender"]) == sender_email
-                            && s(&value["owner"]) == s(&m["owner"])
-                            && value["load_images"] == true
-                    });
-                    if trusted {
-                        ui.label(
-                            Text::new("Remitente de confianza")
-                                .small()
-                                .color(look::muted()),
-                        );
-                        if ui.small_button("Quitar confianza").clicked() {
-                            *cmd = Command::Api(
-                                "/api/trusted".into(),
-                                json!({"owner":s(&m["owner"]),"sender":sender_email,"delete":true}),
-                            );
-                        }
-                    } else if ui.small_button("Confiar en este remitente").clicked() {
-                        *cmd = Command::Api(
-                            "/api/trusted".into(),
-                            json!({"owner":s(&m["owner"]),"sender":sender_email,"load_images":true}),
-                        );
-                    }
                     if !s(&m["list_unsubscribe"]).is_empty() {
                         ui.label(
                             Text::new(format!(
@@ -1579,23 +1604,37 @@ impl Inbox {
                     );
                 }
                 ui.add_space(15.);
-                if !arr(&m["attachments"]).is_empty() {
-                    ui.strong("Adjuntos");
+                let files=arr(&m["attachments"]);
+                if !files.is_empty() {
+                    ui.separator();
+                    ui.add_space(6.);
+                    ui.strong(format!("Archivos adjuntos ({})",files.len()));
                 }
-                for f in arr(&m["attachments"]) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "{} ({} KB)",
-                            s(&f["name"]),
-                            f["size"].as_u64().unwrap_or(0).div_ceil(1024)
-                        ));
-                        if ui.button("Vista previa segura").clicked() {
-                            *cmd = Command::Preview(id(f));
-                        }
-                        if ui.button("Guardar").clicked() {
-                            *cmd = Command::Download(id(f));
-                        }
+                for f in files {
+                    let name=s(&f["name"]);
+                    let ext=Path::new(name).extension().and_then(|v|v.to_str())
+                        .filter(|v|!v.is_empty() && v.len()<=6 && v.chars().all(|c|c.is_ascii_alphanumeric()))
+                        .unwrap_or("ARCH").to_ascii_uppercase();
+                    let bytes=f["size"].as_u64().unwrap_or_default();
+                    let size=if bytes>=1048576 {format!("{:.1} MB",bytes as f64/1048576.)}else{format!("{} KB",bytes.div_ceil(1024))};
+                    egui::Frame::new().fill(look::soft()).stroke(egui::Stroke::new(1.,look::accent())).corner_radius(12).inner_margin(12).show(ui,|ui|{
+                        ui.set_width(ui.available_width().min(660.));
+                        let wide=ui.available_width()>460.;
+                        ui.horizontal(|ui|{
+                            egui::Frame::new().fill(BLUE).corner_radius(7).inner_margin(8).show(ui,|ui|{
+                                ui.label(Text::new(ext).strong().color(Color::WHITE));
+                            });
+
+                            ui.vertical(|ui|{
+                                ui.set_width((ui.available_width()-if wide{215.}else{0.}).max(60.));
+                                ui.add(egui::Label::new(Text::new(name).strong().color(look::ink())).truncate()).on_hover_text(name);
+                                ui.small(size);
+                            });
+                            if wide {attachment_actions(ui,f,cmd);}
+                        });
+                        if !wide {ui.horizontal_wrapped(|ui|attachment_actions(ui,f,cmd));}
                     });
+                    ui.add_space(4.);
                 }
                 ui.add_space(15.);
                 ui.horizontal_wrapped(|ui| {
@@ -1623,6 +1662,18 @@ impl Inbox {
         };
         ui.horizontal_wrapped(|ui| {
             ui.heading(&title);
+            let folder=FOLDERS[self.folder].0;
+            if matches!(folder,"spam"|"trash") && self.custom_folder.is_empty() && self.label.is_empty() && !self.filter.everywhere {
+                let caption=if folder=="spam" {"Vaciar spam"}else{"Vaciar papelera"};
+                let ids:Vec<i64>=arr(&data["messages"]).iter().filter(|m|m["folder"]==folder).map(id).collect();
+                if ui.add_enabled(!ids.is_empty(),Button::new(caption)).clicked(){
+                    let mut counts=std::collections::BTreeMap::new();
+                    for m in arr(&data["messages"]).iter().filter(|m|m["folder"]==folder) {
+                        *counts.entry(s(&m["owner"])).or_insert(0usize)+=1;
+                    }
+                    self.empty_request=Some(json!({"empty_folder":folder,"owner":data["me"],"ids":ids,"counts":counts}));
+                }
+            }
             ui.add_space(12.);
             if ui.selectable_label(!self.unread, "Todos").clicked() {
                 self.unread = false;
@@ -2759,6 +2810,30 @@ impl Inbox {
             });
         self.settings_window(ui, &data, &mut cmd);
         self.preview_window(ui);
+        if self.empty_request.as_ref().is_some_and(|req|req["owner"]!=data["me"] || req["empty_folder"]!=FOLDERS[self.folder].0 || self.opened.is_some()) {self.empty_request=None;}
+        if let Some(req)=&self.empty_request {
+            let spam=req["empty_folder"]=="spam";
+            let mut active=true;
+            let mut confirmed=false;
+            let mut cancel=false;
+            egui::Window::new(if spam{"Vaciar spam"}else{"Vaciar papelera"}).open(&mut active)
+                .collapsible(false).resizable(false).default_width(420.).anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO)
+                .show(ui.ctx(),|ui|{
+                    ui.strong(format!("Mensajes sincronizados: {}",arr(&req["ids"]).len()));
+                    if req["owner"]=="*" {ui.label("Todas las cuentas de la vista unificada");}
+                    if let Some(counts)=req["counts"].as_object(){
+                        for (owner,n) in counts {ui.label(format!("{owner} · {n}"));}
+                    }
+                    ui.label("Se incluyen los mensajes ocultos por los filtros.");
+                    ui.label(if spam {"Se moverán a la papelera de cada cuenta."} else {"Se borrarán de este equipo y se solicitará su eliminación definitiva en el servidor. No se puede deshacer."});
+                    ui.horizontal(|ui|{
+                        cancel=ui.button("Cancelar").clicked();
+                        confirmed=ui.button(if spam{"Mover a la papelera"}else{"Eliminar definitivamente"}).clicked();
+                    });
+                });
+            if confirmed {cmd=Command::Empty(req.clone());}
+            if confirmed || cancel || !active || req["owner"]!=data["me"] {self.empty_request=None;}
+        }
         if let Some((message_id, deadline)) = self.undo_send {
             let seconds = deadline
                 .saturating_duration_since(Instant::now())

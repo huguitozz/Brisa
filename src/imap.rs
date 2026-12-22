@@ -733,6 +733,7 @@ fn process_operation(
                     }
                 }
                 "delete" => {
+                    ensure!(payload["bulk"]!=true || capabilities.1,"El servidor no permite borrar solo los mensajes seleccionados (UIDPLUS).");
                     store_flag(session, uid, true, "\\Deleted")?;
                     expunge_uid(session, uid, capabilities)?;
                 }
