@@ -1874,8 +1874,13 @@ fn save_composed(
     let cc = field(obj, "cc", 8192)?.trim();
     let bcc = field(obj, "bcc", 8192)?.trim();
     let body_markup = field(obj, "body", 5_000_000)?;
-    let body = plain_from_markup(body_markup);
-    let html = rich_html(body_markup, field(obj, "html", 5_000_000).unwrap_or_default());
+    let (body, html) = if obj["visual_html"].is_string() {
+        let visual = crate::editor::Editor::new(field(obj, "visual_html", 15_000_000)?);
+        ensure!(visual.text() == body_markup, "El texto y el formato del borrador no coinciden.");
+        (body_markup.to_owned(), visual.safe_html())
+    } else {
+        (plain_from_markup(body_markup), rich_html(body_markup, field(obj, "html", 5_000_000).unwrap_or_default()))
+    };
     let files = composed_files(db, owner, obj)?;
     let existing_id = obj["id"].as_i64().filter(|id| *id != 0);
     let message_id = existing_id
@@ -1962,7 +1967,7 @@ fn save_composed(
             id
         ],
     )?;
-    save_mime(db, id, Some(html), None, None)?;
+    save_mime(db, id, Some(html), None, Some(&[]))?;
     harvest_contacts(db, owner, &[to, cc, bcc]);
     if folder == "draft" {
         queue_change(db, id, "replace_draft", json!({}))?;

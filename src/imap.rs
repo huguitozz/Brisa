@@ -621,10 +621,13 @@ fn raw_for_append(db: &Connection, owner: &str, mid: i64) -> Result<Vec<u8>> {
             ))
         },
     )?;
-    Ok(format!(
-        "From: {sender}\r\nTo: {to}\r\nCc: {cc}\r\nSubject: {subject}\r\nDate: {date}\r\nMessage-ID: <{message_id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}"
-    )
-    .into_bytes())
+    let mut raw = format!("From: {sender}\r\nTo: {to}\r\nCc: {cc}\r\nSubject: {subject}\r\nDate: {date}\r\nMessage-ID: <{message_id}>\r\nMIME-Version: 1.0\r\n").into_bytes();
+    if let Some(html) = crate::mail::read_mime(db, owner, mid)?.flatten() {
+        raw.extend(lettre::message::MultiPart::alternative_plain_html(body, html).formatted());
+    } else {
+        raw.extend(format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{body}").as_bytes());
+    }
+    Ok(raw)
 }
 
 fn process_operation(

@@ -310,7 +310,9 @@ struct Draft {
     refs: String,
     preview: bool,
     schedule_text: String,
-    selection: Option<(usize, usize)>,
+    editor: Option<crate::editor::Editor>,
+    copies: bool,
+    link: String,
     dirty_since: Option<Instant>,
     last_saved: Option<Instant>,
 }
@@ -444,7 +446,7 @@ impl Draft {
     fn payload(&self) -> Value {
         json!({
             "id":self.current,"owner":self.owner,"to":self.to,"cc":self.cc,"bcc":self.bcc,
-            "subject":self.subject,"body":self.body,"attachments":self.files,
+            "subject":self.subject,"body":self.body,"visual_html":self.editor.as_ref().map(|e|e.safe_html()),"attachments":self.files,
             "in_reply_to":self.in_reply_to,"refs":self.refs
         })
     }
@@ -455,25 +457,18 @@ impl Draft {
         }
     }
 
-    fn wrap_selection(&mut self, open: &str, close: &str) {
-        let chars: Vec<char> = self.body.chars().collect();
-        let (start, end) = self
-            .selection
-            .filter(|(start, end)| start <= end && *end <= chars.len())
-            .unwrap_or((chars.len(), chars.len()));
-        let selected: String = chars[start..end].iter().collect();
-        let replacement = if selected.is_empty() {
-            format!("{open}texto{close}")
-        } else {
-            format!("{open}{selected}{close}")
-        };
-        self.body = format!(
-            "{}{}{}",
-            chars[..start].iter().collect::<String>(),
-            replacement,
-            chars[end..].iter().collect::<String>()
-        );
-        self.mark_dirty();
+    fn prepare_editor(&mut self, db: &Connection) {
+        if self.editor.is_some() { return; }
+        let stored = self.current.and_then(|id| crate::mail::read_mime(db,&self.owner,id).ok().flatten().flatten());
+        self.editor = Some(stored.as_deref().map(crate::editor::Editor::new)
+            .filter(|e| e.text() == self.body)
+            .unwrap_or_else(|| {
+                let mut e = crate::editor::Editor::new("");
+                e.insert_at_cursor(&self.body);
+                e.select_range(0..0);
+                e
+            }));
+        self.copies = !self.cc.is_empty() || !self.bcc.is_empty();
     }
 
     fn recipient_field(
@@ -485,7 +480,7 @@ impl Draft {
     ) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label(label);
+            ui.add_sized([48.,34.], egui::Label::new(Text::new(label).color(look::muted())));
             let value = match which {
                 0 => &mut self.to,
                 1 => &mut self.cc,
@@ -493,8 +488,8 @@ impl Draft {
             };
             let response = ui.add(
                 TextEdit::singleline(value)
-                    .hint_text("Direcciones separadas por comas")
-                    .desired_width((ui.available_width() - 8.).max(60.)),
+                    .margin(egui::Margin::symmetric(12,9)).hint_text("Nombre o correo electrónico")
+                    .desired_width((ui.available_width() - 24.).max(60.)),
             );
             changed = response.changed();
             if response.has_focus() {
@@ -546,132 +541,79 @@ impl Draft {
 
     fn render(&mut self, ui: &mut Ui, data: &Value, notice: &mut String) -> Command {
         let mut cmd = Command::None;
+        ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
         ui.horizontal_wrapped(|ui| {
-            ui.heading(if self.current.is_some() {
-                "Editar borrador"
-            } else {
-                "Nuevo mensaje"
-            });
-            ui.label(Text::new("De").color(look::muted()));
+            ui.heading(if self.current.is_some() {"Editar borrador"} else {"Nuevo mensaje"});
+            if self.dirty_since.is_some() || self.current.is_some() {
+                ui.label(Text::new(if self.dirty_since.is_some() {"Guardando…"} else {"Guardado"}).small().color(look::muted()));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized([48.,34.], egui::Label::new(Text::new("De").color(look::muted())));
             egui::ComboBox::from_id_salt("cuenta_redaccion")
-                .width(230.)
-                .selected_text(&self.owner)
+                .width(240.).selected_text(&self.owner)
                 .show_ui(ui, |ui| {
                     for account in arr(&data["accounts"]) {
                         ui.selectable_value(&mut self.owner, s(account).to_owned(), s(account));
                     }
                 });
-            ui.label(
-                Text::new(if data["smtp"] == true {
-                    "SMTP activo"
-                } else {
-                    "Solo correo @local"
-                })
-                .color(look::muted()),
-            );
-            if self.dirty_since.is_some() {
-                ui.label(Text::new("Autoguardando…").small().color(look::muted()));
-            } else if self.current.is_some() {
-                ui.label(Text::new("Borrador guardado").small().color(look::muted()));
-            }
+            if data["smtp"] != true { ui.small("Solo correo @local"); }
+            if ui.selectable_label(self.copies, "CC / CCO").clicked() { self.copies = !self.copies; }
         });
-        ui.add_space(8.);
-        if self.recipient_field(ui, "Para", 0, data) {
-            self.mark_dirty();
+        for (i,label) in ["Para","CC","CCO"].iter().enumerate() {
+            if i>0 && !self.copies && self.cc.is_empty() && self.bcc.is_empty() { break; }
+            if self.recipient_field(ui,label,i as u8,data) { self.mark_dirty(); }
         }
-        if self.recipient_field(ui, "CC", 1, data) {
-            self.mark_dirty();
-        }
-        if self.recipient_field(ui, "CCO", 2, data) {
-            self.mark_dirty();
-        }
-        if ui
-            .add(
-                TextEdit::singleline(&mut self.subject)
-                    .hint_text("Asunto")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed()
-        {
-            self.mark_dirty();
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (label, open, close) in [
-                ("N", "<b>", "</b>"),
-                ("K", "<i>", "</i>"),
-                ("S", "<u>", "</u>"),
-                ("• Lista", "<ul><li>", "</li></ul>"),
-                ("1. Lista", "<ol><li>", "</li></ol>"),
-                ("Cita", "<blockquote>", "</blockquote>"),
-                ("Código", "<code>", "</code>"),
-            ] {
-                if ui.button(label).clicked() {
-                    self.wrap_selection(open, close);
-                }
-            }
-            if ui.button("Enlace").clicked() {
-                self.wrap_selection("<a href=\"https://\">", "</a>");
-            }
-            ui.separator();
-            ui.menu_button("Plantilla", |ui| {
-                let templates = arr(&data["templates"]);
-                if templates.is_empty() {
-                    ui.label("Sin plantillas. Créalas en Ajustes de correo.");
-                }
-                for template in templates {
-                    if ui.button(s(&template["name"])).clicked() {
-                        if self.subject.is_empty() {
-                            self.subject = s(&template["subject"]).into();
+        if ui.add(TextEdit::singleline(&mut self.subject).hint_text("Asunto")
+            .font(egui::FontId::proportional(18.)).margin(egui::Margin::symmetric(14,10))
+            .desired_width(f32::INFINITY)).changed() { self.mark_dirty(); }
+
+        let editor = self.editor.as_mut().unwrap();
+        let mut changed = false;
+        egui::Frame::new().fill(look::panel()).corner_radius(14).inner_margin(12).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                ui.add_enabled_ui(!self.preview, |ui| {
+                    changed |= editor.mail_controls(ui,&mut self.link);
+                    ui.separator();
+                    ui.menu_button("Plantilla", |ui| {
+                        let templates = arr(&data["templates"]);
+                        if templates.is_empty() { ui.label("Crea plantillas en Ajustes de correo."); }
+                        for template in templates {
+                            if ui.button(s(&template["name"])).clicked() {
+                                if self.subject.is_empty() { self.subject = s(&template["subject"]).into(); }
+                                changed |= editor.replace_range(0..0,&format!("{}\n",s(&template["body"])));
+                                ui.close_menu();
+                            }
                         }
-                        self.body = format!("{}\n{}", s(&template["body"]), self.body);
-                        self.mark_dirty();
-                        ui.close_menu();
+                    });
+                    if ui.button("Firma").clicked() {
+                        let signature = s(&data["settings"]["signature"]);
+                        if signature.is_empty() { *notice = "Define tu firma en Ajustes de correo.".into(); }
+                        else if !self.body.contains(signature) {
+                            let end = editor.char_count();
+                            changed |= editor.replace_range(end..end,&format!("\n\n-- \n{signature}"));
+                        }
                     }
-                }
+                });
+                ui.toggle_value(&mut self.preview, "Vista previa");
             });
-            if ui.button("Firma").clicked() {
-                let signature = s(&data["settings"]["signature"]);
-                if signature.is_empty() {
-                    *notice = "Define tu firma en Ajustes de correo.".into();
-                } else if !self.body.contains(signature) {
-                    self.body.push_str(&format!("\n\n-- \n{signature}"));
-                    self.mark_dirty();
-                }
-            }
-            ui.checkbox(&mut self.preview, "Vista previa");
+            ui.separator();
+            let height = (ui.available_height()-if self.files.is_empty() {85.} else {145.}).max(160.);
+            ScrollArea::vertical().id_salt("texto_mensaje")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .max_height(height).auto_shrink([false,false]).show(ui, |ui| {
+                    if self.preview { crate::mailview::show(ui,&editor.safe_html()); }
+                    else {
+                        if self.body.is_empty() && !editor.focused(ui) && !changed {
+                            ui.painter().text(ui.cursor().min,egui::Align2::LEFT_TOP,"Escribe tu mensaje…",egui::FontId::proportional(17.),look::muted());
+                        }
+                        changed |= editor.body(ui,(height/19.).ceil() as usize,None);
+                    }
+                });
         });
-        let height = (ui.available_height() - 190.).max(90.);
-        if self.preview {
-            ScrollArea::vertical()
-                .id_salt("vista_previa_correo")
-                .max_height(height)
-                .show(ui, |ui| {
-                    crate::mailview::show(
-                        ui,
-                        &crate::mail::rich_html(&self.body, ""),
-                    );
-                });
-        } else {
-            ScrollArea::vertical()
-                .id_salt("texto_mensaje")
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let output = egui::TextEdit::multiline(&mut self.body)
-                        .hint_text("Escribe tu mensaje…")
-                        .font(egui::TextStyle::Body)
-                        .desired_width(f32::INFINITY)
-                        .show(ui);
-                    if output.response.changed() {
-                        self.mark_dirty();
-                    }
-                    if let Some(range) = output.cursor_range {
-                        let range = range.as_sorted_char_range();
-                        self.selection = Some((range.start, range.end));
-                    }
-                });
-        }
-        ui.add_space(6.);
+        if changed { self.body = editor.text(); self.mark_dirty(); }
+        if !self.files.is_empty() {
         let mut remove = None;
         ScrollArea::vertical()
             .id_salt("adjuntos")
@@ -693,8 +635,9 @@ impl Draft {
             self.files.remove(idx);
             self.mark_dirty();
         }
+        }
         ui.horizontal_wrapped(|ui| {
-            if action(ui, "Enviar", 100.) {
+            if action(ui, "Enviar", 116.) {
                 cmd = Command::Submit(false)
             }
             ui.menu_button("Enviar más tarde", |ui| {
@@ -790,7 +733,7 @@ impl Draft {
                 }
             });
             ui.label(
-                Text::new("Ctrl+Enter envía · el borrador se autoguardada")
+                Text::new("Ctrl+Enter para enviar")
                     .small()
                     .color(look::muted()),
             );
@@ -992,7 +935,6 @@ impl Inbox {
                     payload,
                 )?;
                 if save {
-                    *notice = "Borrador guardado".into();
                     if let Some(draft) = &mut self.draft {
                         draft.current = result["id"].as_i64();
                         draft.dirty_since = None;
@@ -2795,7 +2737,10 @@ impl Inbox {
                     (self.folder, self.draft.is_some(), self.opened, &self.label),
                 );
                 if let Some(draft) = &mut self.draft {
-                    let rendered = draft.render(ui, &data, notice);
+                    draft.prepare_editor(db);
+                    let rendered = ScrollArea::vertical().id_salt("redaccion")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| draft.render(ui, &data, notice)).inner;
                     if !matches!(rendered, Command::None) {
                         cmd = rendered;
                     }
@@ -3355,4 +3300,35 @@ mod tests {
         sort_messages(&mut rows, 3);
         assert_eq!(s(&rows[0]["subject"]), "A");
     }
+}
+
+#[test]
+fn formatted_mail_roundtrip() -> Result<()> {
+    use crate::mail::{handle, init, read_mime};
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    let post = |path: &str, data: Value| handle(&db, path, Some(&data));
+    post("/api/account", json!({"me":"ana"}))?;
+    let html = "<p><strong>¡Hola!</strong> <em>José</em></p><p><br></p><p>• A &amp; B &lt;3</p>";
+    let editor = crate::editor::Editor::new(html);
+    let mut draft = Draft {
+        owner: "ana@local".into(),
+        to: "leo@local".into(),
+        body: editor.text(),
+        editor: Some(editor),
+        ..Default::default()
+    };
+    draft.current = post("/api/draft", draft.payload())?["id"].as_i64();
+    let data = handle(&db, "/api/mail", None)?;
+    let mut reopened = Draft::edit(&data["messages"][0]);
+    reopened.prepare_editor(&db);
+    assert_eq!(reopened.payload()["visual_html"],html);
+    assert_eq!(reopened.body, "¡Hola! José\n\n• A & B <3");
+    post("/api/send", reopened.payload())?;
+    post("/api/account", json!({"me":"leo"}))?;
+    let received = handle(&db, "/api/mail", None)?;
+    let msg = &received["messages"][0];
+    assert_eq!(msg["body"], reopened.body);
+    assert_eq!(read_mime(&db, "leo@local", id(msg))?.flatten().as_deref(),Some(html));
+    Ok(())
 }

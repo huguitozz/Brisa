@@ -737,7 +737,7 @@ impl Library {
         let custom_templates = self.templates.clone().unwrap_or_default();
         egui::ScrollArea::vertical()
             .id_salt("doc_gallery")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 let margin = ((ui.available_width() - 1020.) * 0.5).max(10.);
                 ui.horizontal_top(|ui| {

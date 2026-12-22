@@ -1510,6 +1510,93 @@ impl Editor {
             });
         act
     }
+    fn next_mail_item(&mut self) -> bool {
+        let at = self.page.sel.end;
+        if !self.page.sel.is_empty() || self.page.paragraphs().end != at { return false; }
+        let line = self.page.text.chars().take(at).collect::<String>();
+        let line = line.rsplit('\n').next().unwrap_or_default();
+        let (prefix, empty) = if let Some(rest) = line.strip_prefix("• ") {
+            ("• ".to_owned(), rest.is_empty())
+        } else if let Some((num, rest)) = line.split_once(". ") {
+            let Some(n) = num.parse::<u32>().ok().and_then(|n| n.checked_add(1)) else { return false; };
+            (format!("{n}. "), rest.is_empty())
+        } else { return false; };
+        if empty {
+            self.replace_range(at-line.chars().count()..at, "");
+        } else {
+            self.insert_at_cursor(&format!("\n{prefix}"));
+        }
+        let end = self.selection().end;
+        self.select_range(end..end);
+        true
+    }
+
+    pub fn mail_controls(&mut self, ui: &mut egui::Ui, url: &mut String) -> bool {
+        use Action::*;
+        let mut action = None;
+        if self.focused(ui) && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter))
+            && self.next_mail_item() {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            self.focus_at(ui);
+            return true;
+        }
+        if self.focused(ui) {
+            ui.input_mut(|input| {
+                for (key, op) in [(egui::Key::B, Toggle(B)), (egui::Key::I, Toggle(I)),
+                    (egui::Key::U, Toggle(U)), (egui::Key::Z, Undo), (egui::Key::Y, Redo)] {
+                    if input.consume_key(egui::Modifiers::COMMAND, key) {
+                        action = Some(op);
+                    }
+                }
+            });
+        }
+        for (label, flag, hint) in [
+            (egui::RichText::new("N").strong(), B, "Negrita · Ctrl+B"),
+            (egui::RichText::new("K").italics(), I, "Cursiva · Ctrl+I"),
+            (egui::RichText::new("S").underline(), U, "Subrayado · Ctrl+U"),
+        ] {
+            if ui.selectable_label(self.page.typing.has(flag), label).on_hover_text(hint).clicked() {
+                action = Some(Toggle(flag));
+            }
+        }
+        ui.separator();
+        for (label, op) in [("• Lista", List(false)), ("1. Lista", List(true))] {
+            if ui.button(label).clicked() { action = Some(op); }
+        }
+        let mut changed = false;
+        ui.menu_button("Insertar", |ui| {
+            if ui.button("Cita").clicked() {
+                let start = self.page.paragraphs().start;
+                self.replace_range(start..start, "❯ ");
+                self.select_range(start+2..start+2);
+                changed = true;
+                ui.close_menu();
+            }
+            if ui.button("Código").clicked() {
+                action = Some(Face(if self.page.typing.face == 2 {0} else {2}));
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.label("Enlace");
+            ui.add(TextEdit::singleline(url).hint_text("https://…").desired_width(230.));
+            if ui.add_enabled(valid_link(url), egui::Button::new("Aplicar enlace")).clicked() {
+                if self.selection().is_empty() { self.insert_at_cursor(url.trim()); }
+                changed = self.apply_link(url);
+                url.clear();
+                ui.close_menu();
+            }
+        });
+        if let Some(op) = action {
+            let collapsed = self.selection().is_empty();
+            changed = self.apply(op);
+            if collapsed && matches!(op, List(_)) {
+                let end = self.selection().end;
+                self.select_range(end..end);
+            }
+            self.focus_at(ui);
+        } else if changed { self.focus_at(ui); }
+        changed
+    }
     pub fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         if let Some(action) = self.toolbar(ui) {
@@ -1707,5 +1794,18 @@ mod tests {
         assert_eq!(e.text(), "");
         assert!(frame(&mut e, vec![key(egui::Key::Y)]));
         assert_eq!(e.text(), "Éxito");
+    }
+}
+
+#[test]
+fn mail_list_enter() {
+    for (first, next) in [("• café", "• "), ("9. café", "10. ")] {
+        let mut e = Editor::new(first);
+        let end = e.char_count();
+        e.select_range(end..end);
+        assert!(e.next_mail_item());
+        assert_eq!(e.text(), format!("{first}\n{next}"));
+        assert!(e.next_mail_item());
+        assert_eq!(e.text(), format!("{first}\n"));
     }
 }
