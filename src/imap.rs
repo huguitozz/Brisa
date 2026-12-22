@@ -306,8 +306,39 @@ fn keyword_label(flags: &str) -> String {
         .replace('_', " ")
 }
 
-fn sync_folder(
-    session: &mut Session,
+// Agrupar cuerpos pequeños sin multiplicar el límite de memoria por el tamaño del buzón.
+fn body_batches(ids:&[u32], sizes:&HashMap<u32,u32>)->Vec<Vec<u32>> {
+    let mut groups=Vec::new();
+    let mut batch=Vec::new();
+    let mut total=0;
+    for &uid in ids {
+        let bytes=sizes.get(&uid).copied().unwrap_or(LIMIT as u32) as usize;
+        if !batch.is_empty() && (batch.len()>=16 || total+bytes>LIMIT) {
+            groups.push(std::mem::take(&mut batch));
+            total=0;
+        }
+        total+=bytes;
+        batch.push(uid);
+    }
+    if !batch.is_empty(){groups.push(batch);}
+    groups
+}
+
+fn uid_set(ids:&[u32])->String {
+    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+fn retire_unbound_deletes(db:&Connection,me:&str)->Result<usize>{
+    // Versiones antiguas borraban la fila local antes de tener el UID de la papelera.
+    // Conservar el registro, sin intentar identificar el destino solo por Message-ID.
+    Ok(db.execute(r#"UPDATE mail_outbox AS o SET state='cancelled',last_error='Borrado sin referencia, no enviado'
+        WHERE owner=? AND action='delete' AND state IN ('error','pending') AND json_valid(payload)
+        AND coalesce(json_extract(payload,'$.remote_uid'),0)=0
+        AND NOT EXISTS(SELECT 1 FROM messages WHERE id=o.message_id AND owner=o.owner)"#,[me])?)
+}
+
+fn sync_folder<T:std::io::Read+std::io::Write>(
+    session: &mut ::imap::Session<T>,
     db: &Connection,
     me: &str,
     folder: &RemoteFolder,
@@ -337,7 +368,21 @@ fn sync_folder(
             params![me, folder.remote],
         )?;
     }
-    let remote_uids: HashSet<u32> = session.uid_search("ALL")?;
+    // Para carpetas pequeñas, una sola consulta da altas, bajas, tamaños y banderas.
+    let mut metadata=HashMap::new();
+    let mut sizes=HashMap::new();
+    let remote_uids: HashSet<u32> = if mailbox.exists==0 { HashSet::new() }
+    else if mailbox.exists<=2500 {
+        let rows=session.uid_fetch("1:*","(UID FLAGS RFC822.SIZE)")?;
+        for f in rows.iter() {
+            if let Some(uid)=f.uid {
+                if let Some(size)=f.size {sizes.insert(uid,size);}
+                metadata.insert(uid,flags_text(f.flags()));
+            }
+        }
+        if metadata.len()==mailbox.exists as usize {metadata.keys().copied().collect()}
+        else {session.uid_search("ALL")?}
+    } else {session.uid_search("ALL")?};
     let known: HashMap<u32, i64> = {
         let mut stmt = db.prepare(
             "SELECT remote_uid,id FROM messages WHERE owner=? AND remote_folder=? AND remote_uid IS NOT NULL AND remote_uidvalidity=?",
@@ -359,12 +404,17 @@ fn sync_folder(
         let mut stmt=db.prepare("SELECT remote_uid,id FROM messages m WHERE owner=? AND remote_folder=? AND remote_uidvalidity=? AND remote_uid IS NOT NULL AND NOT EXISTS(SELECT 1 FROM mail_mime WHERE mid=m.id AND (html IS NOT NULL OR raw IS NOT NULL)) ORDER BY remote_uid DESC LIMIT 32")?;
         stmt.query_map(params![me,folder.remote,validity], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<HashMap<_,_>>>()?
     };
-    for (uid,mid) in missing {
-        let rows=session.uid_fetch(uid.to_string(),format!("(UID BODY.PEEK[]<0.{}>)",LIMIT+1))?;
-        if let Some(raw)=rows.iter().find(|f| f.uid==Some(uid)).and_then(|f|f.body()).filter(|b|b.len()<=LIMIT) {
-            if let Ok(msg)=crate::mail::decode_message(me,raw) {
-                crate::mail::save_mime(db,mid,msg.html,None,Some(raw))?;
-                report["changed"]=json!(report["changed"].as_u64().unwrap_or_default()+1);
+    let mut repair:Vec<_>=missing.keys().copied().collect();
+    repair.sort_unstable_by(|a,b|b.cmp(a));
+    for batch in body_batches(&repair,&sizes) {
+        let rows=session.uid_fetch(uid_set(&batch),format!("(UID BODY.PEEK[]<0.{}>)",LIMIT+1))?;
+        for f in rows.iter() {
+            let Some(mid)=f.uid.and_then(|uid|missing.get(&uid)) else {continue};
+            if let Some(raw)=f.body().filter(|b|b.len()<=LIMIT) {
+                if let Ok(msg)=crate::mail::decode_message(me,raw) {
+                    crate::mail::save_mime(db,*mid,msg.html,None,Some(raw))?;
+                    report["changed"]=json!(report["changed"].as_u64().unwrap_or_default()+1);
+                }
             }
         }
     }
@@ -374,26 +424,26 @@ fn sync_folder(
         .copied()
         .filter(|uid| remote_uids.contains(uid))
         .collect();
-    for chunk in known_uids.chunks(200) {
-        let set = chunk
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        if set.is_empty() {
-            continue;
+    for chunk in known_uids.chunks(400) {
+        let need:Vec<_>=chunk.iter().copied().filter(|uid|!metadata.contains_key(uid)).collect();
+        if !need.is_empty() {
+            for f in session.uid_fetch(uid_set(&need),"(UID FLAGS)")?.iter() {
+                if let Some(uid)=f.uid {metadata.insert(uid,flags_text(f.flags()));}
+            }
         }
-        let fetches = session.uid_fetch(set, "(UID FLAGS)")?;
-        for fetch in fetches.iter() {
-            let Some(uid) = fetch.uid else { continue };
-            let Some(mid) = known.get(&uid) else { continue };
-            let flags = flags_text(fetch.flags());
+        let tx=db.unchecked_transaction()?;
+        for uid in chunk {
+            let Some(flags)=metadata.get(uid) else {continue};
+            let mid=known[uid];
             let label = keyword_label(&flags);
-            db.execute(
+            tx.prepare_cached(
                 r#"UPDATE messages SET unread=?,starred=?,answered=?,remote_flags=?,
                    label=CASE WHEN ?<>'' THEN ? ELSE label END,
                    folder=CASE WHEN folder IN ('snoozed','scheduled') THEN folder ELSE ? END
-                   WHERE id=? AND owner=? AND NOT EXISTS(SELECT 1 FROM mail_outbox WHERE message_id=messages.id AND state IN ('pending','error'))"#,
+                   WHERE id=? AND owner=? AND (unread IS NOT ?1 OR starred IS NOT ?2
+                   OR answered IS NOT ?3 OR remote_flags IS NOT ?4 OR (?5<>'' AND label IS NOT ?6)
+                   OR (folder NOT IN ('snoozed','scheduled') AND folder IS NOT ?7))
+                   AND NOT EXISTS(SELECT 1 FROM mail_outbox WHERE message_id=messages.id AND state IN ('pending','error'))"#)?.execute(
                 params![
                     !flags.contains("\\Seen"),
                     flags.contains("\\Flagged"),
@@ -407,8 +457,9 @@ fn sync_folder(
                 ],
             )?;
         }
+        tx.commit()?;
     }
-    // Mensajes nuevos. La primera vez se traen los 500 más recientes por
+    // Mensajes nuevos. La primera vez se traen los 100 más recientes por
     // carpeta; después, hasta 1000 nuevos por pasada, de más nuevo a más viejo.
     let mut new_uids: Vec<u32> = remote_uids
         .iter()
@@ -417,70 +468,78 @@ fn sync_folder(
         .collect();
     new_uids.sort_unstable_by(|a, b| b.cmp(a));
     let first_sync = previous_validity.is_none() && known.is_empty();
-    let cap = if first_sync { 500 } else { 1000 };
+    let cap = if first_sync { 100 } else { 1000 };
     let partial = new_uids.len() > cap;
     new_uids.truncate(cap);
     let query = format!("(UID FLAGS BODY.PEEK[]<0.{}>)", LIMIT + 1);
-    for uid in new_uids {
-        let fetches = session.uid_fetch(uid.to_string(), &query)?;
-        let Some(fetch) = fetches.iter().find(|f| f.uid == Some(uid)) else {
-            continue;
-        };
-        let flags = flags_text(fetch.flags());
-        let unread = !flags.contains("\\Seen");
-        let starred = flags.contains("\\Flagged");
-        let label = keyword_label(&flags);
-        let raw = fetch.body().unwrap_or_default();
-        let owned;
-        let raw = if raw.len() > LIMIT {
-            report["skipped"] = json!(report["skipped"].as_u64().unwrap_or_default() + 1);
-            let headers = session.uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[HEADER])")?;
-            let header = headers
-                .iter()
-                .find(|f| f.uid == Some(uid))
-                .and_then(|f| f.header())
-                .unwrap_or_default();
-            owned = [
-                header,
-                "\r\n[Mensaje demasiado grande para descargarlo completo en Brisa. Consúltalo en el servidor.]\r\n".as_bytes(),
-            ]
-            .concat();
-            &owned
-        } else {
-            raw
-        };
-        let mid = match crate::mail::import_remote_message(
-            db,
-            me,
-            raw,
-            unread,
-            starred,
-            &label,
-            &folder.local,
-            Some((&folder.remote, uid)),
-            Some(validity),
-            &flags,
-        ) {
-            Ok(mid) => mid,
-            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
-            Err(_) => {
-                report["skipped"] = json!(report["skipped"].as_u64().unwrap_or_default() + 1);
-                continue;
+    // En buzones grandes consultar tamaños solo de los nuevos antes de agrupar.
+    if new_uids.len()>1 && sizes.is_empty() {
+        for chunk in new_uids.chunks(400) {
+            for f in session.uid_fetch(uid_set(chunk),"(UID RFC822.SIZE)")?.iter() {
+                if let (Some(uid),Some(size))=(f.uid,f.size){sizes.insert(uid,size);}
             }
-        };
-        report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
-        if folder.local == "inbox" {
-            let notify = crate::mail::apply_rules(db, me, mid).unwrap_or(true);
-            if unread && notify {
-                report["count"] = json!(report["count"].as_u64().unwrap_or_default() + 1);
-                if let Ok((sender, subject)) = db.query_row(
-                    "SELECT sender,subject FROM messages WHERE id=?",
-                    [mid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    if let Some(items) = report["notifications"].as_array_mut() {
-                        if items.len() < 10 {
-                            items.push(json!({"id":mid,"owner":me,"sender":sender,"subject":subject}));
+        }
+    }
+    for batch in body_batches(&new_uids,&sizes) {
+        let fetches=session.uid_fetch(uid_set(&batch), &query)?;
+        for uid in batch {
+            let Some(fetch)=fetches.iter().find(|f| f.uid==Some(uid) && f.body().is_some()) else {continue};
+            let flags = flags_text(fetch.flags());
+            let unread = !flags.contains("\\Seen");
+            let starred = flags.contains("\\Flagged");
+            let label = keyword_label(&flags);
+            let raw = fetch.body().unwrap_or_default();
+            let owned;
+            let raw = if raw.len() > LIMIT {
+                report["skipped"] = json!(report["skipped"].as_u64().unwrap_or_default() + 1);
+                let headers = session.uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[HEADER])")?;
+                let header = headers
+                    .iter()
+                    .find(|f| f.uid == Some(uid))
+                    .and_then(|f| f.header())
+                    .unwrap_or_default();
+                owned = [
+                    header,
+                    "\r\n[Mensaje demasiado grande para descargarlo completo en Brisa. Consúltalo en el servidor.]\r\n".as_bytes(),
+                ]
+                .concat();
+                &owned
+            } else {
+                raw
+            };
+            let mid = match crate::mail::import_remote_message(
+                db,
+                me,
+                raw,
+                unread,
+                starred,
+                &label,
+                &folder.local,
+                Some((&folder.remote, uid)),
+                Some(validity),
+                &flags,
+            ) {
+                Ok(mid) => mid,
+                Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                Err(_) => {
+                    report["skipped"] = json!(report["skipped"].as_u64().unwrap_or_default() + 1);
+                    continue;
+                }
+            };
+            report["changed"] = json!(report["changed"].as_u64().unwrap_or_default() + 1);
+            if folder.local == "inbox" {
+                let notify = crate::mail::apply_rules(db, me, mid).unwrap_or(true);
+                if unread && notify {
+                    report["count"] = json!(report["count"].as_u64().unwrap_or_default() + 1);
+                    if let Ok((sender, subject)) = db.query_row(
+                        "SELECT sender,subject FROM messages WHERE id=?",
+                        [mid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    ) {
+                        if let Some(items) = report["notifications"].as_array_mut() {
+                            if items.len() < 10 {
+                                items.push(json!({"id":mid,"owner":me,"sender":sender,"subject":subject}));
+                            }
                         }
                     }
                 }
@@ -567,6 +626,7 @@ fn payload_uid(payload: &Value) -> Result<u32> {
     payload["remote_uid"]
         .as_u64()
         .and_then(|uid| u32::try_from(uid).ok())
+        .filter(|uid|*uid>0)
         .context("La operación no tiene UID remoto")
 }
 
@@ -770,7 +830,9 @@ fn process_outbox(
     report: &mut Value,
     before_download: bool,
 ) -> Result<()> {
-    let settled=settle_moves(db,me)?;
+    let retired=retire_unbound_deletes(db,me)?;
+    if retired>0 {report["cancelled_deletes"]=json!(retired);}
+    let settled=settle_moves(db,me)?+retired;
     report["changed"]=json!(report["changed"].as_u64().unwrap_or_default()+settled as u64);
     let now = chrono::Utc::now().to_rfc3339();
     let operations = {
@@ -792,6 +854,11 @@ fn process_outbox(
         let original=payload.clone();
         let mut payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
         if matches!(action.as_str(),"flags"|"move"|"label"|"delete") && (payload_uid(&payload).is_err() || payload["remote_folder"].as_str().unwrap_or_default().is_empty()) {
+            if action=="delete" {
+                db.execute("UPDATE mail_outbox SET state='cancelled',last_error='Falta la referencia original' WHERE id=? AND payload=?",params![id,original])?;
+                report["cancelled_deletes"]=json!(report["cancelled_deletes"].as_u64().unwrap_or_default()+1);
+                continue;
+            }
             if before_download && action=="move" { continue; }
             if let Some(mid)=message_id {
                 if let Ok((folder,uid,validity))=db.query_row("SELECT remote_folder,remote_uid,remote_uidvalidity FROM messages WHERE owner=? AND id=?",params![me,mid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?))) {
@@ -846,7 +913,7 @@ fn process_outbox(
     Ok(())
 }
 
-fn download(db: &Connection, me: &str) -> Result<Value> {
+fn download(db: &Connection, me: &str, progress: &dyn Fn()) -> Result<Value> {
     let account = account_for(me)?;
     let mut session = login_account(&account)?;
     let capabilities = session
@@ -860,12 +927,14 @@ fn download(db: &Connection, me: &str) -> Result<Value> {
     // Antes de la descarga aplazar los movimientos sin origen hasta conocer los UID.
     // Primero se suben los cambios locales; después se reconcilia el servidor.
     process_outbox(&mut session, db, me, &capabilities, &mut report,true)?;
+    if report["changed"]!=0 {progress();}
     for folder in &folders {
         if let Err(error) = sync_folder(&mut session, db, me, folder, &mut report) {
             if let Some(errors) = report["errors"].as_array_mut() {
                 errors.push(json!(format!("{}: {error}", folder.remote)));
             }
         }
+        if folder.local=="inbox" {progress();}
     }
     // Volver a intentar con las correspondencias obtenidas durante esta pasada.
     // Las reglas pueden haber generado movimientos durante la descarga.
@@ -912,13 +981,13 @@ fn store(db: &Connection, me: &str, source: &str, pending: Batch) -> Result<Valu
     Ok(json!({"count": count, "skipped": skipped}))
 }
 
-pub fn sync(db: &Connection, me: &str) -> Result<Value> {
+pub fn sync(db: &Connection, me: &str,progress:&dyn Fn()) -> Result<Value> {
     ensure!(enabled(me), "IMAP no está configurado para este buzón.");
     let _guard = SYNC
         .try_lock()
         .map_err(|_| anyhow!("Ya hay una sincronización IMAP en curso."))?;
     schema(db)?;
-    download(db, me).map_err(|error| {
+    download(db, me,progress).map_err(|error| {
         anyhow!("Error IMAP: {error}. Comprueba conexión, servidor y credenciales.")
     })
 }
@@ -1143,5 +1212,71 @@ fn gmail_trash_wire_commands() -> Result<()> {
     let sent=String::from_utf8(bytes.borrow().clone())?;
     assert_eq!(sent.lines().nth(1),Some(r#"a2 UID MOVE 12 "[Gmail]/Papelera""#));
     assert_eq!(sent.lines().nth(2),Some(r#"a3 UID COPY 13 "[Gmail]/Correo no deseado""#));
+    Ok(())
+}
+
+#[test]
+fn unbound_delete_is_not_replayed()->Result<()> {
+    let db=Connection::open_in_memory()?;
+    crate::mail::init(&db)?;
+    for (owner,uid) in [("a",None),("b",None),("a",Some(8))] {
+        crate::mail::enqueue(&db,owner,Some(12),"delete",json!({"remote_folder":"Trash","remote_uid":uid}))?;
+    }
+    db.execute("UPDATE mail_outbox SET state='error',next_try='2099'",[])?;
+    assert_eq!(retire_unbound_deletes(&db,"a")?,1);
+    assert_eq!(retire_unbound_deletes(&db,"a")?,0);
+    assert_eq!(db.query_row("SELECT count(*) FROM mail_outbox WHERE state='error'",[],|r|r.get::<_,usize>(0))?,2);
+    Ok(())
+}
+
+#[test]
+fn bounded_batches(){
+    let ids:Vec<u32>=(1..=100).collect();
+    let mut sizes:HashMap<u32,u32>=ids.iter().map(|&id|(id,1024)).collect();
+    assert_eq!(body_batches(&ids,&sizes).len(),7);
+    sizes.remove(&2);
+    sizes.insert(4,20_000_000);
+    let groups=body_batches(&ids,&sizes);
+    assert_eq!(groups[1],vec![2]);
+    assert_eq!(groups[3],vec![4]);
+    assert_eq!(groups.concat(),ids);
+}
+
+
+#[test]
+fn external_changes_and_batched_fetch()->Result<()> {
+    use std::io::{Read, Write, Cursor};
+    use std::rc::Rc;
+    use std::cell::RefCell;
+    struct Wire(Cursor<Vec<u8>>, Rc<RefCell<Vec<u8>>>);
+    impl Read for Wire {
+        fn read(&mut self, buf:&mut [u8])->std::io::Result<usize>{self.0.read(buf)}
+    }
+    impl Write for Wire {
+        fn write(&mut self, buf:&[u8])->std::io::Result<usize>{self.1.borrow_mut().write(buf)}
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let bytes=Rc::new(RefCell::new(Vec::new()));
+    let db=Connection::open_in_memory()?;
+    crate::mail::init(&db)?;
+    db.execute_batch("INSERT INTO messages(id,owner,remote_folder,remote_uidvalidity,remote_uid,folder) VALUES
+        (1,'a','INBOX',42,1,'inbox'),(2,'a','INBOX',42,2,'inbox');
+        INSERT INTO mail_mime(mid,html) VALUES(1,'old');")?;
+    let raw="From: x@example.org\r\nSubject: New\r\n\r\nHello";
+    let mut replies=String::from("a1 OK login\r\n* 3 EXISTS\r\n* OK [UIDVALIDITY 42] valid\r\na2 OK selected\r\n* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged) RFC822.SIZE 80)\r\n* 2 FETCH (UID 3 FLAGS () RFC822.SIZE 80)\r\n* 3 FETCH (UID 4 FLAGS () RFC822.SIZE 80)\r\na3 OK metadata\r\n");
+    for uid in [3,4] {
+        replies+=&format!("* {} FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n",uid-1,raw.len());
+    }
+    replies+="a4 OK bodies\r\n";
+    let wire=Wire(Cursor::new(replies.into_bytes()),bytes.clone());
+    let mut session=::imap::Client::new(wire).login("test","test").map_err(|(e,_)|e)?;
+    let folder=RemoteFolder{remote:"INBOX".into(),local:"inbox".into(),attributes:String::new(),delimiter:"/".into(),selectable:true};
+    sync_folder(&mut session,&db,"a",&folder,&mut json!({"notifications":[]}))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM messages",[],|r|r.get::<_,usize>(0))?,3);
+    assert!(db.query_row("SELECT starred=1 AND unread=0 FROM messages WHERE id=1",[],|r|r.get::<_,bool>(0))?);
+    assert_eq!(db.query_row("SELECT count(*) FROM messages WHERE remote_uid=2",[],|r|r.get::<_,usize>(0))?,0);
+    let sent=String::from_utf8(bytes.borrow().clone())?;
+    assert!(sent.contains("UID FETCH 4,3 "),"{sent}");
+    assert_eq!(sent.lines().count(),4);
     Ok(())
 }

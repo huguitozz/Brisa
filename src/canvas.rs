@@ -425,6 +425,7 @@ pub struct Editor {
     spell_open: bool,
     zoom: f32,
     page_count: usize,
+    cursor_page: Option<(usize,usize)>,
     suggestions: HashMap<(Lang, String), Vec<String>>,
     setup: PageSetup,
     comments: Vec<DocComment>,
@@ -728,6 +729,7 @@ impl Editor {
             spell_open: false,
             zoom: 1.,
             page_count: 1,
+            cursor_page: None,
             suggestions: HashMap::new(),
             setup,
             comments,
@@ -956,6 +958,13 @@ impl Editor {
             self.blocks.push(Block::Text(Text::new("")))
         }
         self.active = index;
+        if matches!(self.blocks[index],Block::PageBreak|Block::SectionBreak(_)) {
+            if let Some(Block::Text(t))=self.blocks.get_mut(index+1) {
+                t.select_range(0..0);
+                self.active=index+1;
+                self.focus=Some(index+1);
+            }
+        }
     }
     fn insert_path(&mut self, path: &Path) -> Result<bool> {
         let ext = path
@@ -1102,82 +1111,78 @@ impl Editor {
         }
         (pages, heights, setups)
     }
-    /// Parte los bloques de texto que no caben en lo que queda de página,
-    /// por el límite de párrafo o frase más cercano, para que el documento
-    /// fluya de página en página como en un procesador de textos. No cuenta
-    /// como edición del usuario: el contenido no cambia.
-    fn reflow(&mut self, ui: &Ui, content_w: f32, content_h: f32) {
-        for _ in 0..64 {
-            let mut remaining = content_h;
-            let mut candidate = None;
-            for i in 0..self.blocks.len() {
-                if matches!(self.blocks[i], Block::PageBreak | Block::SectionBreak(_)) {
-                    remaining = content_h;
-                    continue;
-                }
-                let height = self.block_height(ui, i, content_w);
-                if height > remaining + 4. {
-                    let is_text = matches!(self.blocks[i], Block::Text(_));
-                    if is_text && height > content_h * 0.4 && remaining > content_h * 0.2 {
-                        // Parte el bloque para llenar lo que queda de página.
-                        candidate = Some((i, height, remaining));
-                        break;
+    fn reflow(&mut self,ui:&Ui,available:f32) {
+        let mut setup=self.setup.clone();
+        let (_,_,mut width,mut height)=self.page_geometry(available);
+        let mut remaining=height;
+        let mut index=0;
+        let mut splits=0;
+        while index<self.blocks.len() {
+            if let Block::SectionBreak(next)=&self.blocks[index] {setup=next.clone();}
+            if matches!(self.blocks[index],Block::PageBreak|Block::SectionBreak(_)) {
+                (_,_,width,height)=self.page_geometry_setup(&setup,available);
+                remaining=height;
+                index+=1;
+                continue;
+            }
+            let h=self.block_height(ui,index,width);
+            if h<=remaining {remaining-=h;index+=1;continue;}
+            if let Block::Text(t)=&mut self.blocks[index] {
+                let fit=if remaining>=60. {t.fit_rows(ui,width,remaining-6.)} else {None};
+                if let Some(at)=fit {
+                    let follow=t.focused(ui) || self.focus==Some(index);
+                    let tail_selected=t.selection().start>=at;
+                    if let Some(tail)=t.split_at(at) {
+                        self.blocks.insert(index+1,Block::Text(tail));
+                        if self.active>index || (self.active==index && tail_selected) {self.active+=1;}
+                        if let Some(i)=&mut self.focus {if *i>index {*i+=1;}}
+                        if follow {self.focus=Some(index+usize::from(tail_selected));}
+                        if let Some((i,_))=&mut self.removed {if *i>index {*i+=1;}}
+                        splits+=1;
+                        if splits>=64 {ui.ctx().request_repaint();break;}
+                        remaining=height;
+                        index+=1;
+                        continue;
                     }
-                    if is_text && height > content_h {
-                        candidate = Some((i, height, content_h));
-                        break;
-                    }
-                    // Cabe en una página nueva (o es un bloque no textual más
-                    // alto que una página, que desborda su hoja): pasa entero.
-                    remaining = (content_h - height).max(0.);
-                    continue;
                 }
-                remaining -= height;
+                if remaining<height && h>height {remaining=height;continue;}
             }
-            let Some((index, height, remaining)) = candidate else {
-                return;
+            remaining=(height-h).max(0.);
+            index+=1;
+        }
+    }
+
+    fn navigate_pages(&mut self,ui:&Ui,pages:&[Vec<usize>],setups:&[PageSetup],available:f32){
+        let Some(Block::Text(t))=self.blocks.get(self.active) else {return;};
+        if !t.focused(ui) || !t.selection().is_empty(){return;}
+        use egui::Key;
+        let Some(key)=ui.input(|i|[Key::PageDown,Key::PageUp,Key::ArrowDown,Key::ArrowUp,Key::ArrowRight,Key::ArrowLeft]
+            .into_iter().find(|k|i.modifiers.is_none() && i.key_pressed(*k))) else {return;};
+        let down=matches!(key,Key::PageDown|Key::ArrowDown|Key::ArrowRight);
+        let Some(page)=pages.iter().position(|p|p.contains(&self.active)) else {return;};
+        let jump=matches!(key,Key::PageUp|Key::PageDown);
+        let width=self.page_geometry_setup(&setups[page],available).2;
+        if !jump {
+            let at_edge=match key {
+                Key::ArrowLeft=>t.selection().start==0,
+                Key::ArrowRight=>t.selection().end==t.char_count(),
+                _=>t.edge(ui,width,down)
             };
-            let Block::Text(text) = &mut self.blocks[index] else {
-                return;
-            };
-            let chars: Vec<char> = text.text().chars().collect();
-            if chars.len() < 120 {
-                return;
-            }
-            let target = (chars.len() as f32 * (remaining / height).clamp(0.12, 0.92)) as usize;
-            let window = (chars.len() / 4).max(40);
-            let from = target.saturating_sub(window);
-            let to = (target + window).min(chars.len());
-            let boundary = |pred: &dyn Fn(&[char], usize) -> Option<usize>| {
-                (from..to)
-                    .filter_map(|i| pred(&chars, i))
-                    .min_by_key(|at| at.abs_diff(target))
-            };
-            let at = boundary(&|chars, i| (chars[i] == '\n').then_some(i + 1))
-                .or_else(|| {
-                    boundary(&|chars, i| {
-                        (chars[i] == '.' && chars.get(i + 1) == Some(&' ')).then_some(i + 2)
-                    })
-                })
-                .or_else(|| boundary(&|chars, i| (chars[i] == ' ').then_some(i + 1)));
-            let Some(at) = at.filter(|at| *at >= 40 && *at + 40 <= chars.len()) else {
-                return;
-            };
-            let cursor_in_tail = text.selection().start >= at;
-            let Some(tail) = text.split_at(at) else {
-                return;
-            };
-            self.blocks.insert(index + 1, Block::Text(tail));
-            if self.active > index {
-                self.active += 1;
-            } else if self.active == index && cursor_in_tail {
-                self.active = index + 1;
-                self.focus = Some(index + 1);
-            }
-            if let Some((removed, _)) = &mut self.removed {
-                if *removed > index {
-                    *removed += 1;
-                }
+            if !at_edge {return;}
+        }
+        let is_text=|i:&usize|matches!(self.blocks[*i],Block::Text(_));
+        let target=if jump {
+            let destination=if down {page+1} else {page.wrapping_sub(1)};
+            pages.get(destination).and_then(|p|p.iter().copied().find(is_text))
+        } else if down { (self.active+1..self.blocks.len()).find(is_text) }
+        else { (0..self.active).rev().find(is_text) };
+        if let Some(i)=target {
+            if let Block::Text(next)=&mut self.blocks[i] {
+                if !ui.input_mut(|input|input.consume_key(egui::Modifiers::NONE,key)){return;}
+                let at=if down || jump {0} else {next.char_count()};
+                next.select_range(at..at);
+                self.active=i;
+                self.focus=Some(i);
             }
         }
     }
@@ -2133,10 +2138,18 @@ impl Editor {
         let mut action = None;
         // Páginas A4: se parte el texto que no cabe y cada hoja se dibuja
         // separada, con su número al pie, igual que saldrá al exportar.
-        let (page_w, page_h, content_w, content_h) =
-            self.page_geometry(ui.available_width());
-        self.reflow(ui, content_w, content_h);
-        let (pages, heights, setups) = self.paginate(ui, ui.available_width());
+        let available=ui.available_width();
+        self.reflow(ui,available);
+        let (pages, heights, setups) = self.paginate(ui, available);
+        self.navigate_pages(ui,&pages,&setups,available);
+        if let Some(page)=pages.iter().position(|p|p.contains(&self.active)) {
+            if let Some(Block::Text(t))=self.blocks.get(self.active) {
+                if t.focused(ui) && self.cursor_page.is_some_and(|(block,last)|block==self.active && last!=page) {
+                    self.focus=Some(self.active);
+                }
+            }
+            self.cursor_page=Some((self.active,page));
+        }
         if self.page_count != pages.len() {
             self.page_count = pages.len();
             ui.ctx().request_repaint();
@@ -2150,6 +2163,7 @@ impl Editor {
         });
         egui::ScrollArea::vertical()
             .id_salt("doc-canvas")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -2159,7 +2173,7 @@ impl Editor {
                         }
                         let setup = &setups[page_index];
                         let (page_w, page_h, content_w, content_h) =
-                            self.page_geometry_setup(setup, ui.available_width());
+                            self.page_geometry_setup(setup, available);
                         let margin = ((page_w - content_w) / 2.).round() as i8;
                         let (header, footer) = setup.page_label(page_index, pages.len(), &self.document_title.clone());
                         let used: f32 = page.iter().map(|i| heights[*i]).sum();
@@ -2812,7 +2826,7 @@ impl Editor {
                     ui.add_space(24.);
                 });
             });
-        let _ = page_w;
+
         if let Some((i, op)) = action {
             match op {
                 0 => {
@@ -2956,8 +2970,7 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let (_, _, content_w, content_h) = doc.page_geometry(1000.);
-                doc.reflow(ui, content_w, content_h);
+                doc.reflow(ui,1000.);
                 let (pages, _, _) = doc.paginate(ui, 1000.);
                 assert!(pages.len() >= 3, "páginas: {}", pages.len());
                 // Ningún bloque se pierde ni se repite al paginar.
@@ -2999,5 +3012,58 @@ mod tests {
         let doc = Editor::new("<img src=\"https://example.org/a.jpg\"><p>ejemplo</p>");
         assert!(!doc.safe_html().contains("https://"));
         assert!(Block::image(b"garbage").is_err());
+    }
+}
+
+#[test]
+fn mixed_pages_keep_cursor_and_text(){
+    let raw="á".repeat(4200);
+    let mut doc=Editor::new("");
+    let mut t=Text::new(&raw);
+    t.select_range(4200..4200);
+    doc.blocks=vec![Block::Text(Text::new("Título")),Block::SectionBreak(PageSetup{
+        size:"A5".into(),landscape:true,..Default::default()
+    }),Block::Text(t)];
+    doc.active=2;
+    doc.focus=Some(2);
+    let ctx=egui::Context::default();
+    let _=ctx.run(Default::default(),|ctx|{
+        egui::CentralPanel::default().show(ctx,|ui|{
+            doc.reflow(ui,900.);
+            let (pages,heights,setups)=doc.paginate(ui,900.);
+            assert!(pages.len()>2);
+            for (p,setup) in pages.iter().zip(setups.iter()).skip(1) {
+                let height=doc.page_geometry_setup(setup,900.).3;
+                assert!(p.iter().map(|&i|heights[i]).sum::<f32>()<=height+0.1);
+            }
+            assert_eq!(doc.focus,Some(doc.blocks.len()-1));
+            assert_eq!(doc.active,doc.blocks.len()-1);
+            assert_eq!(doc.blocks[2..].iter().map(Block::plain).collect::<String>(),raw);
+            let n=doc.blocks.len();
+            doc.reflow(ui,900.);
+            assert_eq!(doc.blocks.len(),n);
+        });
+    });
+}
+
+#[test]
+fn page_keys_transfer_focus_both_ways() {
+    let mut doc=Editor::new("");
+    doc.blocks=vec![Block::Text(Text::new("Uno")),Block::PageBreak,Block::Text(Text::new("Dos"))];
+    doc.focus=Some(0);
+    let ctx=egui::Context::default();
+    for (key,expected) in [(None,0),(Some(egui::Key::PageDown),2),(Some(egui::Key::PageUp),0)] {
+        let mut input=egui::RawInput::default();
+        input.screen_rect=Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1250.,720.)));
+        if let Some(key)=key {
+            input.events.push(egui::Event::Key{key,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE});
+        }
+        let _=ctx.run(input,|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                doc.show(ui);
+                assert_eq!(doc.active,expected);
+                assert!(matches!(&doc.blocks[expected],Block::Text(t) if t.focused(ui)));
+            });
+        });
     }
 }

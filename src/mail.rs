@@ -403,6 +403,7 @@ pub fn init(db: &Connection) -> Result<()> {
         action TEXT, payload TEXT DEFAULT '{}', state TEXT DEFAULT 'pending',
         attempts INTEGER DEFAULT 0, next_try TEXT DEFAULT '',
         last_error TEXT DEFAULT '', created TEXT, updated TEXT);
+    CREATE INDEX IF NOT EXISTS outbox_message_state ON mail_outbox(message_id,state);
     CREATE INDEX IF NOT EXISTS mail_outbox_due ON mail_outbox(owner,state,next_try,id);
     CREATE TABLE IF NOT EXISTS mail_rules(
         id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, name TEXT,
@@ -1768,9 +1769,22 @@ fn update(db: &Connection, me: &str, obj: &Value) -> Result<Value> {
             .context("Mensaje inexistente")?;
         ensure!(me == "*" || owner == me, "Mensaje de otra cuenta");
         if obj["permanent_delete"] == true {
-            if let Some(snapshot) = remote_snapshot(db, id) {
+            let snapshot = remote_snapshot(db, id).context("Falta el mensaje")?;
+            let local = owner.ends_with("@local") || db.query_row(
+                "SELECT label='Importado' AND remote_uid IS NULL AND remote_folder='' FROM messages WHERE id=?",
+                [id],|r|r.get::<_,bool>(0))?;
+            if !local {
+                let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m
+                    JOIN mail_folders f ON f.owner=m.owner AND f.remote_name=m.remote_folder
+                    AND f.uidvalidity=m.remote_uidvalidity AND f.local_folder='trash'
+                    WHERE m.id=? AND m.owner=? AND m.folder='trash' AND m.remote_uid>0
+                    AND NOT EXISTS(SELECT 1 FROM mail_outbox WHERE message_id=m.id AND owner=m.owner
+                    AND action IN ('move','delete','replace_draft','append_sent') AND state IN ('pending','error')))",
+                    params![id,owner],|r|r.get(0))?;
+                ensure!(bound,"Espera a que se sincronice la papelera y vuelve a confirmar el borrado.");
                 enqueue(db, &owner, Some(id), "delete", snapshot)?;
             }
+            db.execute("DELETE FROM mail_outbox WHERE owner=? AND message_id=? AND action IN ('flags','label')",params![owner,id])?;
             db.execute("DELETE FROM messages WHERE id=? AND owner=?", params![id, owner])?;
             continue;
         }
@@ -2693,5 +2707,22 @@ fn trash_before_search_index() -> Result<()> {
     init(&db)?;
     init(&db)?;
     assert_eq!(update(&db,"a",&json!({"owner":"a","empty_folder":"trash","ids":[1]}))?["count"],1);
+    Ok(())
+}
+
+#[test]
+fn permanent_delete_waits_for_trash_uid()->Result<()> {
+    let db=Connection::open_in_memory()?;
+    init(&db)?;
+    db.execute_batch("INSERT INTO messages(id,owner,folder,label,remote_folder) VALUES
+        (1,'a','trash','','Trash'),(2,'a','trash','Importado','');
+        INSERT INTO mail_folders(owner,remote_name,local_folder,uidvalidity) VALUES('a','Trash','trash',7);")?;
+    let request=json!({"permanent_delete":true,"ids":[1]});
+    assert!(update(&db,"a",&request).is_err());
+    update(&db,"a",&json!({"permanent_delete":true,"ids":[2]}))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM mail_outbox",[],|r|r.get::<_,usize>(0))?,0);
+    db.execute("UPDATE messages SET remote_uid=8,remote_uidvalidity=7 WHERE id=1",[])?;
+    update(&db,"a",&request)?;
+    assert_eq!(db.query_row("SELECT json_extract(payload,'$.remote_uid') FROM mail_outbox WHERE action='delete'",[],|r|r.get::<_,usize>(0))?,8);
     Ok(())
 }

@@ -1,4 +1,4 @@
-BRISA 1.6.9  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.10  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
@@ -51,7 +51,7 @@ Outlook, Hotmail, Live y Microsoft 365 usan OAuth: registra tu propia aplicació
 
 Sincronización
 --------------
-Brisa descubre las carpetas del servidor y sincroniza en ambos sentidos al conectar y cada dos minutos mientras esté abierta. «Actualizar» fuerza una revisión. La primera pasada importa hasta 500 mensajes recientes por carpeta y las siguientes hasta 1000 nuevos por carpeta; se omiten mensajes de más de 12 MiB. Leído, destacado, respondido, etiquetas, movimientos entre carpetas, borradores, enviados y borrados se suben por IMAP; sin conexión quedan en una cola local con reintentos. Puedes crear, renombrar y borrar carpetas personalizadas desde Ajustes de correo. La bandeja unificada reúne todas las cuentas.
+Brisa descubre las carpetas del servidor y sincroniza en ambos sentidos al conectar y cada dos minutos mientras esté abierta. «Actualizar» fuerza una revisión. La primera pasada importa hasta 100 mensajes recientes por carpeta y las siguientes hasta 1000 nuevos por carpeta; se omiten mensajes de más de 12 MiB. Leído, destacado, respondido, etiquetas, movimientos entre carpetas, borradores, enviados y borrados se suben por IMAP; sin conexión quedan en una cola local con reintentos. Puedes crear, renombrar y borrar carpetas personalizadas desde Ajustes de correo. La bandeja unificada reúne todas las cuentas.
 
 Leer el correo con formato
 --------------------------

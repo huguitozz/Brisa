@@ -2,17 +2,21 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.6.9
+## Descargar Brisa 1.6.10
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.9/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.9/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.9_amd64.deb`. |
-| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.9/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
+| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.10/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.10/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.10_amd64.deb`. |
+| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.10/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
 
-Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.9/chunks](downloads/v1.6.9/chunks).
+Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.10/chunks](downloads/v1.6.10/chunks).
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.9/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.10/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.6.10
+
+IMAP descarga en lotes y muestra los cambios de Recibidos antes de terminar el resto de carpetas. Los borrados antiguos que perdieron su referencia se cancelan sin borrar en el servidor. Revisa la papelera antes de volver a confirmarlos. Documentos mide las líneas para paginar y sigue al cursor con las flechas, Re Pág y Av Pág.
 
 ## Novedades de la versión 1.6.9
 
@@ -77,7 +81,7 @@ La versión 1.6.0 aplica los tres bloques completos: correo, documentos y genera
 
 ### Correo
 
-- **Sincronización IMAP bidireccional**: Brisa descubre las carpetas del servidor (Recibidos, Enviados, Borradores, Archivados, Spam, Papelera y personalizadas), refleja leído/destacado/respondido/etiquetas y sube movimientos, borrados, borradores y enviados. La primera pasada importa hasta 500 mensajes recientes por carpeta y las siguientes hasta 1000 nuevos por carpeta; se omiten mensajes de más de 12 MiB. Los cambios sin conexión quedan en una cola local y se reintentan.
+- **Sincronización IMAP bidireccional**: Brisa descubre las carpetas del servidor (Recibidos, Enviados, Borradores, Archivados, Spam, Papelera y personalizadas), refleja leído/destacado/respondido/etiquetas y sube movimientos, borrados, borradores y enviados. La primera pasada importa hasta 100 mensajes recientes por carpeta y las siguientes hasta 1000 nuevos por carpeta; se omiten mensajes de más de 12 MiB. Los cambios sin conexión quedan en una cola local y se reintentan.
 - **Sesión segura y OAuth**: si marcas recordar sesión, la contraseña o los tokens viven solo en el llavero del sistema (Windows Credential Manager o Secret Service en Linux), nunca en SQLite. OAuth 2.0 con PKCE está disponible para Gmail, Microsoft y Yahoo/AOL, pero Brisa no incluye Client IDs ajenos: registra tu propia aplicación de escritorio y pega su Client ID público. Outlook/Hotmail/Live/Microsoft 365 vuelven como proveedor con ese requisito.
 - **Redacción completa**: Para/CC/CCO, responder, responder a todos y reenviar, firma, nombre visible, Reply-To, contactos con autocompletado, plantillas de correo, formato sencillo, vista previa y autoguardado de borradores.
 - **Organización**: hilos agrupados, bandeja unificada de todas las cuentas, etiquetas, búsquedas guardadas, reglas por remitente/destinatario/asunto/cuerpo/etiqueta/adjuntos, posponer, recordatorio si no responden, enviar más tarde y deshacer envío.
@@ -162,7 +166,7 @@ Consulta la [guía de configuración por proveedor y migración](Guia-Brisa.txt)
 
 ## Cómo se actualiza la bandeja
 
-1. La primera conexión descubre las carpetas del servidor e importa hasta **500 mensajes recientes por carpeta**.
+1. La primera conexión descubre las carpetas del servidor e importa hasta **100 mensajes recientes por carpeta**.
 2. Mientras Brisa esté abierta y conectada, revisa el correo **cada dos minutos** y sube los cambios locales pendientes. También puedes pulsar **Actualizar**.
 3. Si recordaste la sesión, las credenciales se recuperan del llavero del sistema; si no, pulsa **Conectar cuenta** al volver a abrir Brisa.
 

@@ -19,6 +19,7 @@ struct Job {
     user: String,
     kind: JobKind,
     rx: mpsc::Receiver<Report>,
+    progress:mpsc::Receiver<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -30,6 +31,7 @@ enum JobKind {
 #[derive(Default)]
 pub struct Scheduler {
     next: BTreeMap<String, Instant>,
+    repeat:bool,
     pub status: BTreeMap<String, String>,
     job: Option<Job>,
     scan: Option<Instant>,
@@ -40,16 +42,12 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn busy(&self) -> bool { self.job.is_some() }
     pub fn refresh(&mut self, me: &str) {
-        if me == "*" {
-            self.next.clear();
-            self.scan = None;
-            return;
+        if self.job.as_ref().is_some_and(|job| job.kind==JobKind::Sync && (me=="*" || job.user==me)) {
+            self.repeat=true;
         }
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.user == me && job.kind == JobKind::Sync)
-        {
+        if me=="*" {
+            self.next.clear();
+            self.scan=None;
             return;
         }
         self.next.remove(me);
@@ -66,7 +64,11 @@ impl Scheduler {
 
     fn finish(&mut self, user: String, kind: JobKind, report: Report, now: Instant) -> bool {
         if kind == JobKind::Sync {
-            self.next.insert(user.clone(), now + INTERVAL);
+            if std::mem::take(&mut self.repeat) {
+                self.next.insert(user.clone(),now);
+            } else {
+                self.next.insert(user.clone(), now + INTERVAL);
+            }
         }
         self.scan = None;
         match report {
@@ -79,7 +81,9 @@ impl Scheduler {
                     self.events.extend(notifications.iter().cloned());
                 }
                 let time = chrono::Local::now().format("%H:%M").to_string();
-                let message = if errors > 0 {
+                let message = if value["cancelled_deletes"].as_u64().unwrap_or(0)>0 {
+                    format!("{time} · Borrado sin UID cancelado. Revisa la papelera.")
+                } else if errors > 0 {
                     if errors==1 {format!("{time} · 1 incidencia")} else {format!("{time} · {errors} incidencias")}
                 } else if skipped > 0 {
                     format!("{time} · {skipped} omitidos")
@@ -127,7 +131,9 @@ impl Scheduler {
         kind: JobKind,
     ) {
         let (tx, rx) = mpsc::channel();
+        let (notify,progress)=mpsc::channel();
         self.job = Some(Job {
+            progress,
             user: user.clone(),
             kind,
             rx,
@@ -144,9 +150,9 @@ impl Scheduler {
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
                 )?;
                 conn.busy_timeout(Duration::from_secs(8))?;
-                crate::mail::init(&conn)?;
+                conn.execute_batch("PRAGMA foreign_keys=ON;")?;
                 match kind {
-                    JobKind::Sync => crate::imap::sync(&conn, &user),
+                    JobKind::Sync => crate::imap::sync(&conn, &user, &|| {let _=notify.send(());ctx.request_repaint();}),
                     JobKind::Send(id) => crate::mail::send_stored(&conn, id),
                 }
             })();
@@ -165,9 +171,10 @@ impl Scheduler {
                     Err(anyhow::anyhow!("Trabajo de correo interrumpido"))
                 }
                 Err(mpsc::TryRecvError::Empty) => {
+                    let changed=job.progress.try_iter().count()>0;
                     self.job = Some(job);
                     ctx.request_repaint_after(Duration::from_secs(1));
-                    return false;
+                    return changed;
                 }
             };
             dirty = self.finish(job.user, job.kind, result, now);
@@ -245,4 +252,18 @@ fn periodicidad_y_reintento() {
     assert!(scheduler.due(&accounts, now + INTERVAL).is_some());
     scheduler.refresh("b");
     assert_eq!(scheduler.due(&accounts, now).as_deref(), Some("b"));
+}
+
+#[test]
+fn refresh_during_sync_is_coalesced() {
+    let mut s=Scheduler::default();
+    let now=Instant::now();
+    s.job=Some(Job{user:"a".into(),kind:JobKind::Sync,rx:mpsc::channel().1,progress:mpsc::channel().1});
+    s.refresh("*");
+    s.refresh("a");
+    s.job=None;
+    s.finish("a".into(),JobKind::Sync,Ok(serde_json::json!({})),now);
+    assert_eq!(s.due(&["a".into()],now).as_deref(),Some("a"));
+    s.finish("a".into(),JobKind::Sync,Ok(serde_json::json!({})),now);
+    assert_eq!(s.due(&["a".into()],now),None);
 }

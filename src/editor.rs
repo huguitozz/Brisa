@@ -832,6 +832,7 @@ impl Editor {
     }
     /// Pone el foco y el cursor donde marca la selección guardada.
     pub fn focus_at(&self, ui: &egui::Ui) {
+        ui.data_mut(|d| d.insert_temp(self.id.with("reveal"),true));
         let mut state = TextEdit::load_state(ui.ctx(), self.id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(self.page.sel.start),
@@ -869,6 +870,30 @@ impl Editor {
         self.height_cache = Some((key, width.to_bits(), height));
         height
     }
+    // Medir con las mismas fuentes y ancho que usa el editor, también en líneas
+    // vacías y palabras sin espacios. Los índices son caracteres, no bytes.
+    pub fn fit_rows(&self,ui:&egui::Ui,width:f32,height:f32)->Option<usize>{
+        let bold=ui.fonts(|f| f.families().contains(&egui::FontFamily::Name("Bold".into())));
+        let galley=ui.fonts(|f|f.layout_job(layout(&self.page.text,&self.page.styles,width,bold,self.page.align,&[])));
+        let mut count=0;
+        let mut best=None;
+        for row in &galley.rows {
+            if row.rect.bottom()>height {break;}
+            count+=row.char_count_including_newline();
+            // Un salto final genera una fila adicional en el fragmento.
+            let extra=if row.ends_with_newline {row.rect.height().max(26.)} else {0.};
+            if count>0 && count<self.char_count() && row.rect.bottom()+extra<=height {best=Some(count);}
+        }
+        best
+    }
+
+    pub fn edge(&self,ui:&egui::Ui,width:f32,down:bool)->bool {
+        let bold=ui.fonts(|f| f.families().contains(&egui::FontFamily::Name("Bold".into())));
+        let g=ui.fonts(|f|f.layout_job(layout(&self.page.text,&self.page.styles,width,bold,self.page.align,&[])));
+        let row=g.from_ccursor(CCursor::new(self.page.sel.end)).rcursor.row;
+        if down {row+1==g.rows.len()} else {row==0}
+    }
+
     /// Palabras mal escritas del bloque, con caché por texto e idioma.
     pub fn misspellings(
         &mut self,
@@ -1663,6 +1688,13 @@ impl Editor {
             .margin(0)
             .layouter(&mut layouter)
             .show(ui);
+        if ui.data_mut(|d| d.remove_temp::<bool>(self.id.with("reveal"))).unwrap_or(false) {
+            if let Some(range)=output.cursor_range {
+                let caret=output.galley.pos_from_cursor(&range.primary)
+                    .translate(output.galley_pos.to_vec2());
+                ui.scroll_to_rect(caret.expand2(egui::vec2(0.,18.)),None);
+            }
+        }
         let old = buf.before.map(|(text, styles)| {
             let mut old = p.clone();
             old.text = text;
