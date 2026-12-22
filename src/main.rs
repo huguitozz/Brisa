@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod account;
+mod startup;
+mod updater;
 mod desktop;
 mod docs;
 mod canvas;
@@ -132,8 +134,7 @@ struct Brisa {
     restore_password: String,
     log_open: bool,
     help_open: bool,
-    update_rx: Option<std::sync::mpsc::Receiver<Result<Option<general::UpdateInfo>, String>>>,
-    update_info: Option<general::UpdateInfo>,
+    updates: updater::Updates,
 }
 
 fn theme(ctx: &egui::Context) {
@@ -413,46 +414,8 @@ impl Brisa {
                     ui.add_space(8.);
                     heading(ui, "general", &self.language.clone());
                     ui.label(format!("Brisa {}", general::VERSION));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(if self.update_rx.is_some() {
-                                "Comprobando…"
-                            } else {
-                                "Comprobar actualizaciones"
-                            })
-                            .clicked()
-                            && self.update_rx.is_none()
-                        {
-                            action = "update";
-                        }
-                        if let Some(info) = &self.update_info {
-                            ui.label(format!("Nueva versión {}", info.version));
-                            if ui.button("Ver novedades").clicked() {
-                                let _ = webbrowser::open(&info.url);
-                            }
-                            if let (Some(url), Some(name)) =
-                                (&info.asset_url, &info.asset_name)
-                            {
-                                if ui
-                                    .button(format!("Descargar {name}"))
-                                    .on_hover_text(
-                                        "Se abre en el navegador. Instala solo si confías en la release y verifica su firma o suma cuando esté publicada.",
-                                    )
-                                    .clicked()
-                                {
-                                    let _ = webbrowser::open(url);
-                                }
-                            }
-                        }
-                    });
-                    if let Some(info) = &self.update_info {
-                        if !info.notes.trim().is_empty() {
-                            ui.label(
-                                RichText::new(info.notes.chars().take(600).collect::<String>())
-                                    .small()
-                                    .color(look::muted()),
-                            );
-                        }
+                    if self.updates.ui(ui,&self.db,&dir,&mut self.notice) {
+                        action="install";
                     }
                     ui.add_space(10.);
                     ui.separator();
@@ -578,12 +541,15 @@ impl Brisa {
                     Err(e) => format!("Mantenimiento no completado. {e}"),
                 };
             }
-            "update" => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.update_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let _ = tx.send(general::check_update().map_err(|e| e.to_string()));
-                });
+            "install" => {
+                match self.flush().and_then(|_|self.updates.apply(true)) {
+                    Ok(())=>{
+                        self.quit_requested=true;
+                        general::mark_session_clean(&dir);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e)=>self.notice=format!("No se pudo instalar. {e}"),
+                }
             }
             _ => {}
         }
@@ -616,24 +582,8 @@ impl eframe::App for Brisa {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.set_zoom_factor(self.scale);
-        if let Some(rx) = &self.update_rx {
-            match rx.try_recv() {
-                Ok(Ok(Some(info))) => {
-                    self.notice = format!("Hay una nueva versión de Brisa: {}", info.version);
-                    self.update_info = Some(info);
-                    self.update_rx = None;
-                }
-                Ok(Ok(None)) => {
-                    self.notice = "Brisa está actualizada.".into();
-                    self.update_rx = None;
-                }
-                Ok(Err(e)) => {
-                    self.notice = format!("No se pudo comprobar actualizaciones. {e}");
-                    self.update_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_rx = None,
-            }
+        if let Some(dir)=self.path.parent() {
+            self.updates.tick(ctx,dir,&mut self.notice);
         }
         let (ctrl_1, ctrl_2, ctrl_f, ctrl_comma, ctrl_s, f1) = ctx.input(|i| {
             (
@@ -700,7 +650,9 @@ impl eframe::App for Brisa {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
         }
-        if let Some(action) = self.desktop.poll(ctx) {
+        let tray_action=self.desktop.poll(ctx);
+        self.updates.tray(ctx,self.desktop.ready(),tray_action.is_some());
+        if let Some(action) = tray_action {
             match action {
                 desktop::TrayAction::Open => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -714,16 +666,17 @@ impl eframe::App for Brisa {
                 }
                 desktop::TrayAction::Refresh => self.mail.force_sync=Some("*".into()),
                 desktop::TrayAction::Quit => {
-                    self.quit_requested = true;
-                    match self.flush() {
+                    match self.flush().and_then(|_|self.updates.apply(false)) {
+
                         Ok(()) => {
                             if let Some(dir) = self.path.parent() {
                                 general::mark_session_clean(dir);
                             }
+                            self.quit_requested=true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close)
                         }
                         Err(error) => {
-                            self.notice = format!("Hay cambios pendientes de guardar. {error}");
+                            self.notice = format!("No se pudo completar el cierre. {error}");
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         }
                     }
@@ -802,11 +755,11 @@ impl eframe::App for Brisa {
                     }
                     Err(e) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                        self.notice = format!("Hay cambios pendientes de guardar. {e}");
+                        self.notice = format!("No se pudo completar el cierre. {e}");
                     }
                 }
             } else {
-                match self.flush() {
+                match self.flush().and_then(|_|self.updates.apply(false)) {
                     Ok(()) => {
                         if let Some(dir) = self.path.parent() {
                             general::mark_session_clean(dir);
@@ -814,7 +767,7 @@ impl eframe::App for Brisa {
                     }
                     Err(e) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                        self.notice = format!("Hay cambios pendientes de guardar. {e}");
+                        self.notice = format!("No se pudo completar el cierre. {e}");
                     }
                 }
             }
@@ -935,6 +888,7 @@ fn main() -> Result<()> {
             theme(&cc.egui_ctx);
             look::apply(&cc.egui_ctx, look::saved(&db));
             Ok(Box::new(Brisa {
+                updates: updater::Updates::new(&db,has_account),
                 db,
                 path,
                 has_account,
@@ -965,8 +919,6 @@ fn main() -> Result<()> {
                 restore_password: String::new(),
                 log_open: false,
                 help_open: false,
-                update_rx: None,
-                update_info: None,
             }))
         }),
     )

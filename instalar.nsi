@@ -8,10 +8,10 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 Icon "assets\brisa.ico"
 UninstallIcon "assets\brisa.ico"
-VIProductVersion "1.6.8.0"
+VIProductVersion "1.6.9.0"
 VIAddVersionKey "ProductName" "Brisa"
 VIAddVersionKey "FileDescription" "Instalar Brisa"
-VIAddVersionKey "FileVersion" "1.6.8"
+VIAddVersionKey "FileVersion" "1.6.9"
 VIAddVersionKey "LegalCopyright" "Brisa"
 !define MUI_ICON "assets\brisa.ico"
 !define MUI_UNICON "assets\brisa.ico"
@@ -36,6 +36,23 @@ Section "Brisa y menú Inicio" Main
  SectionIn RO
  SetShellVarContext current
  SetOutPath "$INSTDIR"
+ IfSilent 0 ready
+ StrCpy $0 100
+ wait_exit:
+ IfFileExists "$INSTDIR\Brisa.exe" 0 ready
+ ClearErrors
+ FileOpen $1 "$INSTDIR\Brisa.exe" a
+ IfErrors locked
+ FileClose $1
+ Goto ready
+ locked:
+ Sleep 100
+ IntOp $0 $0 - 1
+ IntCmp $0 0 failed failed wait_exit
+ failed:
+ SetErrorLevel 1
+ Abort
+ ready:
  SetOverwrite on
  File /oname=Brisa.exe "target\x86_64-pc-windows-gnu\release\brisa.exe"
  File "Guia-Brisa.txt"
@@ -46,7 +63,7 @@ Section "Brisa y menú Inicio" Main
  CreateShortcut "$SMPROGRAMS\Brisa\Brisa.lnk" "$INSTDIR\Brisa.exe"
  CreateShortcut "$SMPROGRAMS\Brisa\Guía de Brisa.lnk" "$INSTDIR\Guia-Brisa.txt"
  WriteRegStr HKCU "${KEY}" "DisplayName" "Brisa"
- WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.6.8"
+ WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.6.9"
  WriteRegStr HKCU "${KEY}" "Publisher" "Brisa"
  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Brisa.exe"
@@ -76,5 +93,6 @@ Section "Uninstall"
  Delete "$INSTDIR\Fuentes.txt"
  Delete "$INSTDIR\Desinstalar.exe"
  RMDir "$INSTDIR"
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Brisa"
  DeleteRegKey HKCU "${KEY}"
 SectionEnd

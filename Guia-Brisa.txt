@@ -1,7 +1,11 @@
-BRISA 1.6.8  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.9  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
+En Configuración puedes activar el arranque de Brisa al iniciar sesión y su arranque en bandeja. En Omarchy se añade una línea a hypr/autostart.conf. En otros escritorios Linux se utiliza el inicio XDG. Si la bandeja no está disponible, se abre la ventana.
+
+Brisa comprueba las actualizaciones al abrir y cada seis horas. Si hay una nueva versión, descarga el paquete, verifica su SHA-256 y lo instala al salir. Si cierras a la bandeja, usa Salir en el icono. En instalaciones DEB, abre el instalador desde Configuración para autorizar el cambio. Puedes desactivar las actualizaciones automáticas y descargar manualmente desde esa misma pantalla.
+
 En Windows ejecuta Brisa-Instalar-x64.exe. La instalación es para tu usuario. Busca Brisa en Inicio. Puedes quitarla en Configuración > Aplicaciones > Aplicaciones instaladas. El instalador no lleva firma digital.
 
 La aplicación se instala en %LOCALAPPDATA%\Programs\Brisa. La base de datos se guarda en %LOCALAPPDATA%\Brisa\datos\brisa.sqlite y se conserva al desinstalar. Guarda una copia cifrada con contraseña desde Configuración antes de cambiar de versión. La base y la copia sin cifrar contienen el correo y los documentos sin cifrar; las credenciales recordadas viven en el llavero del sistema, no en la base. Los buzones locales comparten el acceso.
@@ -69,7 +73,7 @@ Seguridad: Brisa avisa de fallos SPF/DKIM/DMARC, Reply-To en otro dominio, remit
 
 Configuración
 -------------
-Pulsa «Configuración» en la cabecera. Desde ahí cambias modo claro/oscuro, idioma de interfaz (español/català/English en cabecera y configuración; el resto sigue en español), escala 80–160 %, contraste alto, cuenta, ruta de la base, copia sin cifrar o cifrada con contraseña, restauración de copia cifrada al reiniciar, registro local, mantenimiento de la base y comprobación de actualizaciones en GitHub (descarga manual, sin instalación automática). Atajos globales: Ctrl+1 correo, Ctrl+2 documentos, Ctrl+F buscar, Ctrl+, configuración, Ctrl+S guardar y F1 ayuda. Si Brisa se cerró de forma inesperada, avisa al arrancar.
+Pulsa «Configuración» en la cabecera. Desde ahí cambias modo claro/oscuro, idioma de interfaz (español/català/English en cabecera y configuración; el resto sigue en español), escala 80–160 %, contraste alto, cuenta, ruta de la base, copia sin cifrar o cifrada con contraseña, restauración de copia cifrada al reiniciar, registro local, mantenimiento de la base y actualizaciones automáticas o manuales desde Brisa. Atajos globales: Ctrl+1 correo, Ctrl+2 documentos, Ctrl+F buscar, Ctrl+, configuración, Ctrl+S guardar y F1 ayuda. Si Brisa se cerró de forma inesperada, avisa al arrancar.
 
 Documentos
 ----------

@@ -6,6 +6,9 @@ apps="$base/share/applications"
 icons="$base/share/icons/hicolor/256x256/apps"
 if [ "${1:-}" = "--desinstalar" ]; then
     rm -f "$base/bin/brisa" "$apps/brisa.desktop" "$icons/brisa.png"
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/brisa.desktop"
+    hypr="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/autostart.conf"
+    if [ -f "$hypr" ] && [ ! -L "$hypr" ] && grep -q " # Brisa --autostart$" "$hypr"; then sed -i "/ # Brisa --autostart$/d" "$hypr"; fi
     echo "Brisa desinstalada. Se conservan tus datos."
     exit 0
 fi

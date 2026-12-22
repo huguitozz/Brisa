@@ -246,15 +246,6 @@ pub fn maintenance(db: &Connection) -> Result<String> {
 
 // ----------------------------------------------------- actualizaciones
 
-#[derive(Clone, Debug)]
-pub struct UpdateInfo {
-    pub version: String,
-    pub notes: String,
-    pub url: String,
-    pub asset_url: Option<String>,
-    pub asset_name: Option<String>,
-}
-
 fn version_parts(version: &str) -> Vec<u64> {
     version
         .trim()
@@ -270,53 +261,6 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     a.resize(len, 0);
     b.resize(len, 0);
     a > b
-}
-
-/// Consulta la última release pública de GitHub. Solo lectura: descargar
-/// o instalar siempre requiere confirmación de la persona.
-pub fn check_update() -> Result<Option<UpdateInfo>> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("Brisa/{VERSION}"))
-        .build()?;
-    let response=client.get("https://api.github.com/repos/huguitozz/Brisa/releases/latest").send();
-    let value:serde_json::Value=match response {
-        Ok(r) if r.status().is_success()=>r.json()?,
-        _=>{
-            let manifest=client.get("https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/latest.json").send()?.error_for_status()?;
-            manifest.json()?
-        }
-    };
-    let tag = value["tag_name"].as_str().unwrap_or_default().to_owned();
-    if tag.is_empty() || !is_newer(&tag, VERSION) {
-        return Ok(None);
-    }
-    let asset = value["assets"].as_array().and_then(|assets| {
-        assets.iter().find(|asset| {
-            let name = asset["name"].as_str().unwrap_or_default().to_lowercase();
-            (cfg!(windows) && (name.ends_with(".exe") || name.ends_with(".msi")))
-                || (!cfg!(windows)
-                    && (name.ends_with(".appimage")
-                        || name.ends_with(".deb")
-                        || name.ends_with(".tar.gz")))
-        })
-    });
-    Ok(Some(UpdateInfo {
-        version: tag.trim_start_matches('v').to_owned(),
-        notes: value["body"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(2000)
-            .collect(),
-        url: value["html_url"].as_str().unwrap_or_default().to_owned(),
-        asset_url: asset
-            .and_then(|asset| asset["browser_download_url"].as_str())
-            .map(str::to_owned),
-        asset_name: asset
-            .and_then(|asset| asset["name"].as_str())
-            .map(str::to_owned),
-    }))
 }
 
 // ------------------------------------------------------------- idiomas
