@@ -119,6 +119,7 @@ struct Brisa {
     scheduler: sync::Scheduler,
     desktop: desktop::Desktop,
     quit_requested: bool,
+    can_hide: bool,
     last_title: String,
     mail: inbox::Inbox,
     docs: library::Library,
@@ -146,6 +147,22 @@ impl Brisa {
     fn flush(&mut self) -> Result<()> {
         self.docs.flush(&self.db)?;
         self.mail.flush(&self.db)
+    }
+    fn quit(&mut self, ctx: &egui::Context, install: bool) {
+        match self.flush().and_then(|_| self.updates.apply(install)) {
+            Ok(()) => {
+                if let Some(dir) = self.path.parent() {
+                    general::mark_session_clean(dir);
+                }
+                self.quit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.notice = format!("No se pudo completar el cierre. {error}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
     }
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
@@ -283,6 +300,10 @@ impl Brisa {
                             let _ =
                                 general::set(&self.db, "scale", &self.scale.to_string());
                             ctx.set_zoom_factor(self.scale);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.quit(ctx,false);
+            return;
+        }
                         }
                     });
                     let mut alpha=look::transparency();
@@ -413,6 +434,12 @@ impl Brisa {
                     ui.separator();
                     ui.add_space(8.);
                     heading(ui, "general", &self.language.clone());
+                    if ui.button("Salir de Brisa  ·  Ctrl+Q").clicked() {
+                        action="quit";
+                    }
+                    if !self.can_hide {
+                        ui.small("Esta sesión de Wayland no puede ocultar la ventana. Al cerrar, Brisa saldrá. Para usar la bandeja, activa XWayland y reinicia Brisa.");
+                    }
                     ui.label(format!("Brisa {}", general::VERSION));
                     if self.updates.ui(ui,&self.db,&dir,&mut self.notice) {
                         action="install";
@@ -541,16 +568,8 @@ impl Brisa {
                     Err(e) => format!("Mantenimiento no completado. {e}"),
                 };
             }
-            "install" => {
-                match self.flush().and_then(|_|self.updates.apply(true)) {
-                    Ok(())=>{
-                        self.quit_requested=true;
-                        general::mark_session_clean(&dir);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    Err(e)=>self.notice=format!("No se pudo instalar. {e}"),
-                }
-            }
+            "install" => self.quit(ctx,true),
+            "quit" => self.quit(ctx,false),
             _ => {}
         }
         if let Some(email)=remove {
@@ -582,6 +601,10 @@ impl eframe::App for Brisa {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.set_zoom_factor(self.scale);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.quit(ctx,false);
+            return;
+        }
         if let Some(dir)=self.path.parent() {
             self.updates.tick(ctx,dir,&mut self.notice);
         }
@@ -627,6 +650,7 @@ impl eframe::App for Brisa {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
+                    ui.label("Ctrl+Q · Salir de Brisa");
                     ui.label("Ctrl+1 · Correo");
                     ui.label("Ctrl+2 · Documentos");
                     ui.label("Ctrl+F · Buscar");
@@ -651,7 +675,7 @@ impl eframe::App for Brisa {
             }
         }
         let tray_action=self.desktop.poll(ctx);
-        self.updates.tray(ctx,self.desktop.ready(),tray_action.is_some());
+        self.updates.tray(ctx,self.can_hide && self.desktop.ready(),tray_action.is_some());
         if let Some(action) = tray_action {
             match action {
                 desktop::TrayAction::Open => {
@@ -666,20 +690,8 @@ impl eframe::App for Brisa {
                 }
                 desktop::TrayAction::Refresh => self.mail.force_sync=Some("*".into()),
                 desktop::TrayAction::Quit => {
-                    match self.flush().and_then(|_|self.updates.apply(false)) {
-
-                        Ok(()) => {
-                            if let Some(dir) = self.path.parent() {
-                                general::mark_session_clean(dir);
-                            }
-                            self.quit_requested=true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-                        }
-                        Err(error) => {
-                            self.notice = format!("No se pudo completar el cierre. {error}");
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        }
-                    }
+                    self.quit(ctx,false);
+                    return;
                 }
             }
         }
@@ -746,8 +758,8 @@ impl eframe::App for Brisa {
             }
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.mail.close_to_tray && self.desktop.ready() && !self.quit_requested {
+        if !self.quit_requested && ctx.input(|i| i.viewport().close_requested()) {
+            if self.can_hide && self.mail.close_to_tray && self.desktop.ready() {
                 match self.flush() {
                     Ok(()) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -873,7 +885,23 @@ fn main() -> Result<()> {
         [],
         |r| r.get::<_, bool>(0),
     )?;
+    #[cfg(target_os="linux")]
+    let prefer_x11 = {
+        // winit no implementa set_visible en Wayland. Comprobar la conexión
+        // antes de elegir XWayland para no impedir el inicio sin servidor X.
+        let hypr = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            || std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase().contains("hyprland");
+        let tray = general::get(&db,"start_minimized").as_deref()==Some("1") ||
+            db.query_row("SELECT EXISTS(SELECT 1 FROM mail_settings WHERE key='close_to_tray' AND value='1')",
+                [],|r|r.get::<_,bool>(0)).unwrap_or(false);
+        (hypr || tray) && std::env::var_os("DISPLAY").is_some() && x11rb::connect(None).is_ok()
+    };
     let opts = eframe::NativeOptions {
+        #[cfg(target_os="linux")]
+        event_loop_builder: Some(Box::new(move |builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            if prefer_x11 { builder.with_x11(); }
+        })),
         viewport: egui::ViewportBuilder::default()
             .with_transparent(true)
             .with_icon(look::icon())
@@ -896,6 +924,13 @@ fn main() -> Result<()> {
                 scheduler: Default::default(),
                 desktop: Default::default(),
                 quit_requested: false,
+                #[cfg(target_os="linux")]
+                can_hide: {
+                    use winit::raw_window_handle::{HasWindowHandle,RawWindowHandle};
+                    matches!(cc.window_handle().map(|h|h.as_raw()),Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+                },
+                #[cfg(not(target_os="linux"))]
+                can_hide: true,
                 last_title: String::new(),
                 mail: Default::default(),
                 docs: Default::default(),

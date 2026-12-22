@@ -1,6 +1,6 @@
 [package]
 name = "brisa"
-version = "1.6.10"
+version = "1.6.11"
 edition = "2024"
 rust-version = "1.88"
 
@@ -42,3 +42,5 @@ tray-icon="0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni={version="=0.3.2",default-features=false,features=["async-io","blocking"]}
+winit={version="0.30",default-features=false,features=["x11","rwh_06"]}
+x11rb="0.13"

@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "brisa"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "anyhow",
  "argon2",
@@ -507,6 +507,8 @@ dependencies = [
  "tray-icon",
  "url",
  "webbrowser",
+ "winit",
+ "x11rb",
  "zip",
 ]
 
