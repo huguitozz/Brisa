@@ -6,11 +6,11 @@
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Descargar instalador (PowerShell)](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/descargar-brisa-windows.ps1) | Ejecuta el script desde PowerShell con `powershell -NoProfile -File .\descargar-brisa-windows.ps1` (si tu política de ejecución lo permite) y abre el EXE resultante. Instalación por usuario, sin firma digital. |
+| Windows | [Descargar instalador EXE (64 bits)](https://github.com/huguitozz/Brisa/releases/download/v1.6.12/Brisa-Instalar-x64.exe) | Abre el archivo descargado y sigue el asistente de instalación. Instalación por usuario, sin firma digital. |
 | Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.12_amd64.deb`. |
 | Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
 
-Los descargadores reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.12/chunks](downloads/v1.6.12/chunks).
+El instalador de Windows se descarga completo desde Releases. Los descargadores de respaldo ([Windows PowerShell](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/descargar-brisa-windows.ps1) y Linux) reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.12/chunks](downloads/v1.6.12/chunks).
 
 Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.12/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
 
