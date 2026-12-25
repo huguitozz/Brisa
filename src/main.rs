@@ -143,7 +143,84 @@ fn theme(ctx: &egui::Context) {
     crate::fonts::install(&mut fonts);
     ctx.set_fonts(fonts);
 }
+fn notify_event(event: Value) {
+    let subject = event["subject"].as_str().unwrap_or("Sin asunto");
+    let (title, body) = match event["kind"].as_str() {
+        Some("snooze") => ("Correo pospuesto", subject.to_owned()),
+        Some("reminder") => {
+            ("Recordatorio de correo", format!("Sin respuesta: {subject}"))
+        }
+        _ => (
+            "Correo nuevo",
+            format!(
+                "{} · {}",
+                event["sender"].as_str().unwrap_or_default(),
+                subject
+            ),
+        ),
+    };
+    desktop::notify(title, &body);
+}
 impl Brisa {
+    // Antes de crear una superficie gráfica, conservar el mismo planificador,
+    // contador y conexión D-Bus que usará la ventana al abrirse.
+    #[cfg(target_os = "linux")]
+    fn start_in_tray(&mut self) -> Result<bool> {
+        use desktop::TrayAction;
+        use std::time::{Duration, Instant};
+        if !self.updates.take_tray_start() { return Ok(false); }
+        let me: String = self.db.query_row("SELECT me FROM active_profile WHERE id=1", [], |r|r.get(0))?;
+        let owner = if me=="*" {
+            self.db.query_row("SELECT email FROM profiles ORDER BY email LIMIT 1",[],|r|r.get(0))?
+        } else { me.clone() };
+        if mail::setting(&self.db,&owner,"tray","1")!="1" {return Ok(false);}
+        let ctx=egui::Context::default();
+        let deadline=Instant::now()+Duration::from_secs(60);
+        let mut registered=false;
+        let mut recount=true;
+        self.desktop.set_enabled(true);
+        self.desktop.waiting_for_host(true);
+        loop {
+            let action=self.desktop.poll(&ctx);
+            registered |= self.desktop.ready();
+            match action {
+                Some(TrayAction::Quit)=>{
+                    if let Err(e)=self.updates.apply(false){
+                        self.notice=format!("No se pudo instalar la actualización. {e}");
+                        break;
+                    }
+                    if let Some(dir)=self.path.parent(){general::mark_session_clean(dir);}
+                    return Ok(true);
+                }
+                Some(TrayAction::Open) if registered=>break,
+                Some(TrayAction::Compose)=>{
+                    self.mail.compose_request=true;
+                    break;
+                }
+                Some(TrayAction::Refresh)=>self.scheduler.refresh("*"),
+                _=>{}
+            }
+            if !self.desktop.ready() && (registered || Instant::now()>=deadline) {
+                self.notice="Bandeja no disponible. Se ha abierto la ventana de Brisa.".into();
+                break;
+            }
+            if let Some(dir)=self.path.parent(){ self.updates.tick(&ctx,dir,&mut self.notice); }
+            if self.scheduler.tick(&ctx,&self.db,&self.path) || recount {
+                recount=false;
+                let unread=self.db.query_row(
+                    "SELECT count(*) FROM messages WHERE folder='inbox' AND unread=1 AND (? OR owner=?)",
+                    rusqlite::params![me=="*",me],|r|r.get::<_,usize>(0))?;
+                self.desktop.set_unread(unread);
+            }
+            for event in std::mem::take(&mut self.scheduler.events) {
+                if mail::setting(&self.db,&owner,"notifications","1")=="1" {notify_event(event);}
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        self.desktop.waiting_for_host(false);
+        Ok(false)
+    }
+
     fn flush(&mut self) -> Result<()> {
         self.docs.flush(&self.db)?;
         self.mail.flush(&self.db)
@@ -702,22 +779,7 @@ impl eframe::App for Brisa {
         };
         for event in events {
             if self.mail.settings_loaded && self.mail.notifications_enabled {
-                let subject = event["subject"].as_str().unwrap_or("Sin asunto");
-                let (title, body) = match event["kind"].as_str() {
-                    Some("snooze") => ("Correo pospuesto", subject.to_owned()),
-                    Some("reminder") => {
-                        ("Recordatorio de correo", format!("Sin respuesta: {subject}"))
-                    }
-                    _ => (
-                        "Correo nuevo",
-                        format!(
-                            "{} · {}",
-                            event["sender"].as_str().unwrap_or_default(),
-                            subject
-                        ),
-                    ),
-                };
-                desktop::notify(title, &body);
+                notify_event(event);
             }
         }
         if let Some(me) = self.mail.force_sync.take() {
@@ -879,20 +941,57 @@ fn main() -> Result<()> {
     look::set_transparency(general::get(&db,"glass_percent").and_then(|v|v.parse().ok()).unwrap_or(50));
     general::log_event(&dir, "Brisa iniciado");
 
-    account::restore_sessions(&db);
+    let autostart=std::env::args_os().any(|a|a=="--autostart");
+    if !autostart {account::restore_sessions(&db);}
     let has_account = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM active_profile WHERE id=1)",
         [],
         |r| r.get::<_, bool>(0),
     )?;
+    let mut app=Brisa {
+        updates: updater::Updates::new(&db,has_account),
+        db,
+        path,
+        has_account,
+        setup: (!has_account).then(setup::Setup::default),
+        scheduler: sync::Scheduler::on_launch(autostart),
+        desktop: Default::default(),
+        quit_requested: false,
+        can_hide:true,
+        last_title: String::new(),
+        mail: Default::default(),
+        docs: Default::default(),
+        is_docs: false,
+        remove_email: None,
+        settings_open: false,
+        search: String::new(),
+        notice: if restored {
+            "Base restaurada desde la copia cifrada. La anterior quedó guardada como copia previa."
+                .into()
+        } else if recovered {
+            "Brisa se cerró de forma inesperada la última vez. Tus datos se han recuperado desde la base local."
+                .into()
+        } else {
+            String::new()
+        },
+        language,
+        scale,
+        contrast,
+        backup_password: String::new(),
+        restore_password: String::new(),
+        log_open: false,
+        help_open: false,
+    };
+    #[cfg(target_os="linux")]
+    if app.start_in_tray()? {return Ok(());}
     #[cfg(target_os="linux")]
     let prefer_x11 = {
         // winit no implementa set_visible en Wayland. Comprobar la conexión
         // antes de elegir XWayland para no impedir el inicio sin servidor X.
         let hypr = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
             || std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase().contains("hyprland");
-        let tray = general::get(&db,"start_minimized").as_deref()==Some("1") ||
-            db.query_row("SELECT EXISTS(SELECT 1 FROM mail_settings WHERE key='close_to_tray' AND value='1')",
+        let tray = general::get(&app.db,"start_minimized").as_deref()==Some("1") ||
+            app.db.query_row("SELECT EXISTS(SELECT 1 FROM mail_settings WHERE key='close_to_tray' AND value='1')",
                 [],|r|r.get::<_,bool>(0)).unwrap_or(false);
         (hypr || tray) && std::env::var_os("DISPLAY").is_some() && x11rb::connect(None).is_ok()
     };
@@ -914,47 +1013,15 @@ fn main() -> Result<()> {
         opts,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
-            look::apply(&cc.egui_ctx, look::saved(&db));
-            Ok(Box::new(Brisa {
-                updates: updater::Updates::new(&db,has_account),
-                db,
-                path,
-                has_account,
-                setup: (!has_account).then(setup::Setup::default),
-                scheduler: Default::default(),
-                desktop: Default::default(),
-                quit_requested: false,
-                #[cfg(target_os="linux")]
-                can_hide: {
-                    use winit::raw_window_handle::{HasWindowHandle,RawWindowHandle};
-                    matches!(cc.window_handle().map(|h|h.as_raw()),Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
-                },
-                #[cfg(not(target_os="linux"))]
-                can_hide: true,
-                last_title: String::new(),
-                mail: Default::default(),
-                docs: Default::default(),
-                is_docs: false,
-                remove_email: None,
-                settings_open: false,
-                search: String::new(),
-                notice: if restored {
-                    "Base restaurada desde la copia cifrada. La anterior quedó guardada como copia previa."
-                        .into()
-                } else if recovered {
-                    "Brisa se cerró de forma inesperada la última vez. Tus datos se han recuperado desde la base local."
-                        .into()
-                } else {
-                    String::new()
-                },
-                language,
-                scale,
-                contrast,
-                backup_password: String::new(),
-                restore_password: String::new(),
-                log_open: false,
-                help_open: false,
-            }))
+            look::apply(&cc.egui_ctx, look::saved(&app.db));
+            #[cfg(target_os="linux")]
+            {
+                use winit::raw_window_handle::{HasWindowHandle,RawWindowHandle};
+                app.can_hide=matches!(cc.window_handle().map(|h|h.as_raw()),Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)));
+                app.desktop.attach(&cc.egui_ctx);
+            }
+            Ok(Box::new(app))
+
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))

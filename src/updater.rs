@@ -209,6 +209,11 @@ impl Updates {
             downloading: false,
         }
     }
+    #[cfg(target_os = "linux")]
+    pub fn take_tray_start(&mut self) -> bool {
+        self.hide_until.take().is_some()
+    }
+
     pub fn tray(&mut self, ctx: &egui::Context, ready: bool, opened: bool) {
         if let Some(deadline) = self.hide_until {
             if opened

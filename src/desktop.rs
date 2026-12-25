@@ -207,6 +207,7 @@ mod platform {
 
     #[derive(Default)]
     pub struct Desktop {
+        starting: bool,
         enabled: bool,
         unread: usize,
         last_unread: usize,
@@ -217,6 +218,13 @@ mod platform {
         retry_at: Option<Instant>,
     }
     impl Desktop {
+        pub fn waiting_for_host(&mut self, starting:bool) {self.starting=starting;}
+        pub fn attach(&mut self,ctx:&egui::Context) {
+            if let Some(handle)=&self.tray {
+                let ctx=ctx.clone();
+                let _=handle.update(move |t|t.ctx=ctx);
+            }
+        }
         pub fn ready(&self) -> bool {
             self.enabled && self.available.load(Ordering::Acquire)
                 && self.tray.as_ref().is_some_and(|handle| !handle.is_closed())
@@ -241,7 +249,7 @@ mod platform {
                 if tray.is_closed() {
                     self.tray = None;
                     self.available.store(false, Ordering::Release);
-                    self.retry_at = Some(Instant::now() + Duration::from_secs(30));
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(if self.starting {2} else {30}));
                     ctx.request_repaint_after(Duration::from_secs(30));
                     return Some(TrayAction::Open);
                 }
@@ -255,7 +263,7 @@ mod platform {
                     Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                         self.pending = None;
                         self.available.store(false, Ordering::Release);
-                        self.retry_at = Some(Instant::now() + Duration::from_secs(30));
+                        self.retry_at = Some(Instant::now() + Duration::from_secs(if self.starting {2} else {30}));
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }

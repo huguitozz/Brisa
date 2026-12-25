@@ -1,7 +1,9 @@
-BRISA 1.6.11  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.12  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
 
 Instalar y actualizar
 ---------------------
+En Linux, al iniciar sesión con la opción de bandeja activa, Brisa espera hasta un minuto a que arranque el panel. Si no encuentra bandeja, abre la ventana para que puedas acceder. Al abrir Brisa manualmente aparece la ventana.
+
 Con «Cerrar a la bandeja» activado, Super+W oculta la ventana en Omarchy con XWayland disponible. Ctrl+Q o «Salir de Brisa» cierra la aplicación por completo.
 
 En Configuración puedes activar el arranque de Brisa al iniciar sesión y su arranque en bandeja. En Omarchy se añade una línea a hypr/autostart.conf. En otros escritorios Linux se utiliza el inicio XDG. Si la bandeja no está disponible, se abre la ventana.

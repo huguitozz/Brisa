@@ -51,13 +51,22 @@ impl ::imap::Authenticator for Xoauth2 {
     }
 }
 
+#[derive(Debug)]
+pub struct NetworkUnavailable;
+impl std::fmt::Display for NetworkUnavailable {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("No hay conexión con el servidor IMAP")
+    }
+}
+impl std::error::Error for NetworkUnavailable {}
+
 pub fn login_account(
     account: &crate::setup::Account,
 ) -> Result<::imap::Session<native_tls::TlsStream<TcpStream>>> {
     let tcp = (account.imap.as_str(), 993)
-        .to_socket_addrs()?
+        .to_socket_addrs().context(NetworkUnavailable)?
         .find_map(|addr| TcpStream::connect_timeout(&addr, TIMEOUT).ok())
-        .context("Sin conexión IMAP")?;
+        .context(NetworkUnavailable)?;
     tcp.set_read_timeout(Some(TIMEOUT))?;
     tcp.set_write_timeout(Some(TIMEOUT))?;
     let tls = native_tls::TlsConnector::new()?
@@ -987,9 +996,7 @@ pub fn sync(db: &Connection, me: &str,progress:&dyn Fn()) -> Result<Value> {
         .try_lock()
         .map_err(|_| anyhow!("Ya hay una sincronización IMAP en curso."))?;
     schema(db)?;
-    download(db, me,progress).map_err(|error| {
-        anyhow!("Error IMAP: {error}. Comprueba conexión, servidor y credenciales.")
-    })
+    download(db, me,progress)
 }
 
 #[test]
