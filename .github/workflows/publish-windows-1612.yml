@@ -1,0 +1,29 @@
+name: Publicar instalador de Brisa 1.6.12
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-windows-1612.yml'
+      - 'downloads/v1.6.12/chunks/Brisa-Instalar-x64.exe.part*'
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruir y verificar instalador
+        working-directory: downloads/v1.6.12
+        run: |
+          cat chunks/Brisa-Instalar-x64.exe.part{00,01,02} > Brisa-Instalar-x64.exe
+          grep '  Brisa-Instalar-x64.exe$' SHA256SUMS | sha256sum --check
+      - name: Publicar descarga
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v1.6.12 >/dev/null 2>&1; then
+            gh release upload v1.6.12 downloads/v1.6.12/Brisa-Instalar-x64.exe
+          else
+            gh release create v1.6.12 downloads/v1.6.12/Brisa-Instalar-x64.exe --target "$GITHUB_SHA" --title "Brisa 1.6.12" --notes "Instalador de Windows x64. Inicio en bandeja en Linux y recuperación de la sincronización al conectar la red."
+          fi
