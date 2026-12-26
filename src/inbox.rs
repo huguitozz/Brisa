@@ -800,6 +800,7 @@ pub struct Inbox {
     query: String,
     unread: bool,
     filter: MailFilter,
+    filters_open: bool,
     pub setup_request: Option<String>,
     new_label: String,
     mime: Option<Option<String>>,
@@ -1623,6 +1624,24 @@ impl Inbox {
             if ui.selectable_label(self.unread, "Sin leer").clicked() {
                 self.unread = true;
             }
+            if ui.selectable_label(self.filter.attachments, "Con adjuntos").clicked() {
+                self.filter.attachments = !self.filter.attachments;
+            }
+            let count = self.filter.active() - self.filter.attachments as usize;
+            let filters = if count == 0 { "Filtros".to_owned() } else { format!("Filtros ({count})") };
+            if ui.selectable_label(self.filters_open || count > 0, filters)
+                .on_hover_text("Ámbito, campo, fechas, orden y destacados")
+                .clicked()
+            {
+                self.filters_open = !self.filters_open;
+            }
+            if (self.filter.active() > 0 || self.unread)
+                && ui.small_button("Limpiar filtros").on_hover_text("Conservar el texto de búsqueda").clicked()
+            {
+                self.filter = MailFilter::default();
+                self.unread = false;
+            }
+            ui.add_space(6.);
             if crate::look::action(ui,"Actualizar todo").on_hover_text("Todas las cuentas conectadas y sus carpetas · Ctrl+R").clicked() {
                 *cmd = Command::Sync
             }
@@ -1638,114 +1657,97 @@ impl Inbox {
             }
         });
         // Barra de filtros del buscador. La selección se conserva al filtrar.
-        ui.add_space(4.);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(Text::new("Buscar").small().color(look::muted()));
-            egui::ComboBox::from_id_salt("filtro_ambito")
-                .width(150.)
-                .selected_text(if self.filter.everywhere {
-                    "En todas las carpetas"
-                } else {
-                    "En esta vista"
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.filter.everywhere, false, "En esta vista");
-                    ui.selectable_value(
-                        &mut self.filter.everywhere,
-                        true,
-                        "En todas las carpetas",
-                    );
-                })
-                .response
-                .on_hover_text("Todas las carpetas no incluye la papelera");
-            egui::ComboBox::from_id_salt("filtro_campo")
-                .width(118.)
-                .selected_text(
-                    ["En todo", "Remitente", "Asunto", "Cuerpo", "Adjuntos"][self.filter.field],
-                )
-                .show_ui(ui, |ui| {
-                    for (i, name) in ["En todo", "Remitente", "Asunto", "Cuerpo", "Adjuntos"]
+        if self.filters_open {
+            ui.add_space(4.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(Text::new("Buscar").small().color(look::muted()));
+                egui::ComboBox::from_id_salt("filtro_ambito")
+                    .width(150.)
+                    .selected_text(if self.filter.everywhere {
+                        "En todas las carpetas"
+                    } else {
+                        "En esta vista"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter.everywhere, false, "En esta vista");
+                        ui.selectable_value(
+                            &mut self.filter.everywhere,
+                            true,
+                            "En todas las carpetas",
+                        );
+                    })
+                    .response
+                    .on_hover_text("Todas las carpetas no incluye la papelera");
+                egui::ComboBox::from_id_salt("filtro_campo")
+                    .width(118.)
+                    .selected_text(
+                        ["En todo", "Remitente", "Asunto", "Cuerpo", "Adjuntos"][self.filter.field],
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, name) in ["En todo", "Remitente", "Asunto", "Cuerpo", "Adjuntos"]
+                            .iter()
+                            .enumerate()
+                        {
+                            ui.selectable_value(&mut self.filter.field, i, *name);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Dónde se busca el texto de la cabecera");
+                egui::ComboBox::from_id_salt("filtro_fecha")
+                    .width(128.)
+                    .selected_text(
+                        [
+                            "Cualquier fecha",
+                            "Hoy",
+                            "Últimos 7 días",
+                            "Últimos 30 días",
+                            "Este año",
+                        ][self.filter.period],
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, name) in [
+                            "Cualquier fecha",
+                            "Hoy",
+                            "Últimos 7 días",
+                            "Últimos 30 días",
+                            "Este año",
+                        ]
                         .iter()
                         .enumerate()
-                    {
-                        ui.selectable_value(&mut self.filter.field, i, *name);
-                    }
-                })
-                .response
-                .on_hover_text("Dónde se busca el texto de la cabecera");
-            egui::ComboBox::from_id_salt("filtro_fecha")
-                .width(128.)
-                .selected_text(
-                    [
-                        "Cualquier fecha",
-                        "Hoy",
-                        "Últimos 7 días",
-                        "Últimos 30 días",
-                        "Este año",
-                    ][self.filter.period],
-                )
-                .show_ui(ui, |ui| {
-                    for (i, name) in [
-                        "Cualquier fecha",
-                        "Hoy",
-                        "Últimos 7 días",
-                        "Últimos 30 días",
-                        "Este año",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        ui.selectable_value(&mut self.filter.period, i, *name);
-                    }
-                });
-            egui::ComboBox::from_id_salt("filtro_orden")
-                .width(132.)
-                .selected_text(
-                    [
-                        "Más recientes",
-                        "Más antiguos",
-                        "Por remitente",
-                        "Por asunto",
-                    ][self.filter.sort],
-                )
-                .show_ui(ui, |ui| {
-                    for (i, name) in [
-                        "Más recientes",
-                        "Más antiguos",
-                        "Por remitente",
-                        "Por asunto",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        ui.selectable_value(&mut self.filter.sort, i, *name);
-                    }
-                })
-                .response
-                .on_hover_text("Orden de los resultados");
-            if ui
-                .selectable_label(self.filter.starred, "★ Destacados")
-                .clicked()
-            {
-                self.filter.starred = !self.filter.starred;
-            }
-            if ui
-                .selectable_label(self.filter.attachments, "Con adjuntos")
-                .clicked()
-            {
-                self.filter.attachments = !self.filter.attachments;
-            }
-            if self.filter.active() > 0 || self.unread {
-                if ui
-                    .small_button("Limpiar filtros")
-                    .on_hover_text("Quita los filtros; el texto buscado se queda")
-                    .clicked()
-                {
-                    self.filter = MailFilter::default();
-                    self.unread = false;
+                        {
+                            ui.selectable_value(&mut self.filter.period, i, *name);
+                        }
+                    });
+                egui::ComboBox::from_id_salt("filtro_orden")
+                    .width(132.)
+                    .selected_text(
+                        [
+                            "Más recientes",
+                            "Más antiguos",
+                            "Por remitente",
+                            "Por asunto",
+                        ][self.filter.sort],
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, name) in [
+                            "Más recientes",
+                            "Más antiguos",
+                            "Por remitente",
+                            "Por asunto",
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            ui.selectable_value(&mut self.filter.sort, i, *name);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Orden de los resultados");
+                if ui.selectable_label(self.filter.starred, "★ Destacados").clicked() {
+                    self.filter.starred = !self.filter.starred;
                 }
-            }
-        });
+            });
+        }
         let query = parse_query(&self.query);
         let today = chrono::Local::now().date_naive();
         let mut rows: Vec<_> = arr(&data["messages"])
@@ -1818,11 +1820,13 @@ impl Inbox {
                     .color(look::muted()),
                 );
                 if !self.query.is_empty() {
-                    ui.label(
-                        Text::new("Operadores: de: asunto: etiqueta: con:adjunto sin:leer es:destacado despues:2026-01-01")
-                            .small()
-                            .color(look::muted()),
-                    );
+                    ui.menu_button("Ayuda de búsqueda", |ui| {
+                        ui.label("Puedes combinar varios términos");
+                        ui.monospace("de:ana asunto:viaje");
+                        ui.monospace("etiqueta:trabajo con:adjunto");
+                        ui.monospace("sin:leer es:destacado");
+                        ui.monospace("despues:2026-01-01 antes:2026-02-01");
+                    });
                 }
             } else {
                 ui.label(if visible_checked == self.checked.len() {
@@ -1834,6 +1838,10 @@ impl Inbox {
                         visible_checked
                     )
                 });
+                if ui.small_button("Deseleccionar todo").clicked() {
+                    self.checked.clear();
+                    return;
+                }
                 let mark = rows
                     .iter()
                     .any(|m| self.checked.contains(&id(m)) && m["unread"] == true);
@@ -1881,7 +1889,14 @@ impl Inbox {
                         .color(look::muted()),
                     );
                     ui.add_space(8.);
-                    clear = ui.button("Limpiar filtros").clicked();
+                    if self.filter.active() > 0 || self.unread {
+                        clear = ui.button("Limpiar filtros").clicked();
+                    }
+                    if !self.query.is_empty() && !self.filter.everywhere
+                        && ui.button("Buscar en todas las carpetas").clicked()
+                    {
+                        self.filter.everywhere = true;
+                    }
                 } else {
                     ui.label("No hay mensajes en esta vista.");
                 }
@@ -1991,6 +2006,9 @@ impl Inbox {
                                 *cmd = Command::Update(
                                     json!({"ids":[key],"starred":m["starred"]!=true}),
                                 )
+                            }
+                            Some(3) => {
+                                *cmd = Command::Update(json!({"ids":[key],"unread":m["unread"]!=true}));
                             }
                             Some(_) => {
                                 self.cursor_id = Some(key);
@@ -2638,7 +2656,7 @@ impl Inbox {
             if ctrl_r {
                 cmd = Command::Sync;
             }
-            if !typing && !self.settings_open {
+            if !typing && !self.settings_open && !ui.input(|i| i.modifiers.command || i.modifiers.alt) {
                 let pressed = |key| ui.input(|input| input.key_pressed(key));
                 let current_id = self.opened.or(self.cursor_id);
                 let current = current_id.and_then(|wanted| {
@@ -2939,6 +2957,34 @@ fn compact_contacts() {
     );
 }
 
+fn message_preview(body: &str) -> String {
+    // Limita el coste incluso si el mensaje empieza con miles de espacios.
+    let mut preview = String::with_capacity(180);
+    let mut space = false;
+    for c in body.chars().take(1024) {
+        if c.is_whitespace() {
+            space = !preview.is_empty();
+        } else if !c.is_control() {
+            if space {
+                preview.push(' ');
+                space = false;
+            }
+            preview.push(c);
+            if preview.len() >= 240 {
+                break;
+            }
+        }
+    }
+    preview
+}
+
+#[test]
+fn preview_collapses_layout_whitespace() {
+    assert_eq!(message_preview("  Hola\r\n   Ana\t\t¡qué tal!  "), "Hola Ana ¡qué tal!");
+    assert_eq!(message_preview("  \n "), "");
+    assert!(message_preview(&"é".repeat(3000)).len() <= 243);
+}
+
 fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_tag: Option<&str>) -> Option<u8> {
     use egui::{Align2, FontId, Rect, pos2, vec2};
     let (r, response) =
@@ -3012,9 +3058,12 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_t
         );
     }
     let sender = s(&m["sender"]);
-    let contact = if sender == me { s(&m["to"]) } else { sender };
+    let outgoing = sender == me || matches!(s(&m["folder"]), "sent" | "draft" | "scheduled");
+    let contact = if outgoing { s(&m["to"]) } else { sender };
     let label = contact_label(contact);
-    let name = if sender == me {
+    let name = if outgoing && label.is_empty() {
+        "Sin destinatario".to_owned()
+    } else if outgoing {
         format!("Para: {label}")
     } else {
         label.clone()
@@ -3029,7 +3078,7 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_t
             Color::from_rgb(0, 130, 131),
             Color::from_rgb(135, 72, 194),
             Color::from_rgb(197, 81, 49),
-        ][sender.bytes().map(usize::from).sum::<usize>() % 4];
+        ][contact.bytes().map(usize::from).sum::<usize>() % 4];
         p.circle_filled(c, 16., crate::mix(look::panel()..=tint, 0.19));
         let initial = label
             .chars()
@@ -3081,45 +3130,56 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_t
         primary,
     );
     if wide {
-        let preview = s(&m["body"])
-            .chars()
-            .take(180)
-            .collect::<String>()
-            .replace(['\n', '\r'], " ");
-        draw(split, right - 115., y + 11., &preview, 13., look::muted());
+        let preview = message_preview(s(&m["body"]));
+        let files = arr(&m["attachments"]);
         let tag = folder_tag.unwrap_or_else(|| s(&m["label"]));
-        let suffix = if arr(&m["attachments"]).is_empty() {
-            tag.into()
-        } else if tag.is_empty() {
-            "Adjunto".to_owned()
-        } else {
-            format!("{tag} +")
-        };
-        draw(
-            right - 104.,
-            right,
-            y + 11.,
-            &suffix,
-            12.,
-            look::text(tag_color(tag)),
-        );
+        let mut edge = right;
+        if !files.is_empty() {
+            let count = files.len();
+            let caption = if count == 1 { "1 adjunto".to_owned() } else { format!("{count} adjuntos") };
+            let badge = Rect::from_min_max(pos2(right - 88., y + 1.), pos2(right, y + 22.));
+            p.rect_filled(badge, 10., look::soft());
+            draw(badge.left() + 8., right - 4., y + 11., &caption, 12., look::accent());
+            edge = badge.left() - 10.;
+        }
+        if !tag.is_empty() {
+            let width = ((edge - split) * 0.34).clamp(72., 172.);
+            draw(edge - width, edge, y + 11., tag, 12., look::text(tag_color(tag)));
+            edge -= width + 10.;
+        }
+        draw(split, edge, y + 11., &preview, 13., look::muted());
     }
-    p.text(
-        pos2(right, y - 11.),
-        Align2::RIGHT_CENTER,
-        stamp(&m["date"], false),
-        FontId::proportional(13.),
-        primary,
-    );
-    if unread {
-        p.circle_filled(pos2(x + 3., y), 2.6, BLUE);
-    }
+    let toggle = Rect::from_min_max(pos2(right - 78., y - 25.), pos2(right + 4., y + 1.));
     let res = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let offset = res.hover_pos().map_or(100., |pos| pos.x - x);
+    let can_toggle = wide && !matches!(s(&m["folder"]), "draft" | "scheduled");
+    let over_toggle = can_toggle && res.hover_pos().is_some_and(|pos| toggle.contains(pos));
+    if can_toggle && res.hovered() {
+        p.rect_filled(toggle, 10., if over_toggle { BLUE } else { look::soft() });
+        p.text(
+            toggle.center(), Align2::CENTER_CENTER,
+            if unread { "Leído" } else { "Sin leer" },
+            FontId::proportional(13.),
+            if over_toggle { Color::WHITE } else { look::accent() },
+        );
+    } else {
+        p.text(
+            pos2(right, y - 11.),
+            Align2::RIGHT_CENTER,
+            stamp(&m["date"], false),
+            FontId::proportional(13.),
+            primary,
+        );
+    }
+    if unread {
+        p.rect_filled(Rect::from_center_size(pos2(x + 2., y), vec2(3., 25.)), 2., look::accent());
+    }
     let code = if offset < 31. {
         0
     } else if offset < 60. {
         1
+    } else if over_toggle {
+        3
     } else {
         2
     };
@@ -3133,6 +3193,8 @@ fn row(ui: &mut Ui, m: &Value, me: &str, checked: bool, selected: bool, folder_t
                 "Destacar"
             }
         }
+        3 if unread => "Marcar como leído",
+        3 => "Marcar como no leído",
         _ => contact,
     });
     click.then_some(code)

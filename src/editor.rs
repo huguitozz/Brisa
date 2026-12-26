@@ -748,6 +748,7 @@ enum Action {
     Align(Alignment),
     List(bool),
     Color(Color32),
+    PasteFormat(Style),
     Reset,
 }
 #[derive(Clone)]
@@ -1266,6 +1267,7 @@ impl Editor {
             p.align = a;
         } else {
             let flag_on = match action {
+                Toggle(f) if !range.is_empty() => !p.styles[range.clone()].iter().all(|s| s.has(f)),
                 Toggle(f) => !p.typing.has(f),
                 _ => false,
             };
@@ -1294,7 +1296,23 @@ impl Editor {
                     }
                     Size(n) => style.size = n,
                     Color(c) => style.color = c,
-                    Reset => *style = Style::default(),
+                    PasteFormat(source) => {
+                        style.flags = source.flags;
+                        style.size = source.size;
+                        style.color = source.color;
+                        style.face = source.face;
+                    }
+                    // Un cambio visual nunca debe eliminar comentarios, referencias o revisiones.
+                    Reset => {
+                        *style = Style {
+                            link: style.link,
+                            bookmark: style.bookmark,
+                            comment: style.comment,
+                            footnote: style.footnote,
+                            change: style.change,
+                            ..Style::default()
+                        };
+                    }
                     _ => (),
                 }
             }
@@ -1310,11 +1328,29 @@ impl Editor {
     fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         use Action::*;
         let mut act = None;
+        let active = self.page.typing;
+        // Compartido entre bloques, sin modificar el portapapeles del sistema.
+        let format_key = egui::Id::new("brisa-character-format");
+        let saved = ui.data_mut(|d| d.get_temp::<Style>(format_key));
+        let compact = ui.available_width() < 1120.;
         if ui.memory(|m| m.has_focus(self.id)) {
             ui.input_mut(|input| {
                 use egui::{Key, Modifiers as M};
                 if input.consume_key(M::COMMAND | M::SHIFT, Key::Z) {
                     act = Some(Redo)
+                }
+                for (key, op) in [
+                    (Key::X, Toggle(S)),
+                    (Key::Num7, List(true)),
+                    (Key::Num8, List(false)),
+                    (Key::L, Align(Alignment::Left)),
+                    (Key::E, Align(Alignment::Center)),
+                    (Key::R, Align(Alignment::Right)),
+                    (Key::J, Align(Alignment::Justify)),
+                ] {
+                    if input.consume_key(M::COMMAND | M::SHIFT, key) {
+                        act = Some(op);
+                    }
                 }
                 for (key, a) in [
                     (Key::B, Toggle(B)),
@@ -1329,34 +1365,51 @@ impl Editor {
                 }
             });
         }
-        let active = self.page.typing;
         egui::Frame::new()
             .fill(look::panel())
-            .corner_radius(10)
-            .inner_margin(7)
+            .stroke(egui::Stroke::new(1., look::line()))
+            .corner_radius(14)
+            .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    ui.spacing_mut().interact_size.y = 29.;
-                    for (action, label, enabled, tip) in [
-                        (Undo, "Deshacer", !self.undo.is_empty(), "Deshacer · Ctrl+Z"),
-                        (Redo, "Rehacer", !self.redo.is_empty(), "Rehacer · Ctrl+Y"),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(RichText::new(label).size(14.)).frame(false),
-                            )
-                            .on_hover_text(tip)
+                    ui.spacing_mut().item_spacing = egui::vec2(4., 5.);
+                    ui.spacing_mut().interact_size.y = 31.;
+                    ui.spacing_mut().button_padding = egui::vec2(7., 4.);
+                    // El lienzo ya muestra su propio historial global.
+                    ui.menu_button("Formato", |ui| {
+                        if ui.button("Copiar formato de texto")
+                            .on_hover_text("Copia fuente, tamaño, color y efectos del primer carácter")
                             .clicked()
                         {
-                            act = Some(action)
+                            ui.data_mut(|d| d.insert_temp(format_key, Style {
+                                flags: active.flags,
+                                size: active.size,
+                                face: active.face,
+                                color: active.color,
+                                ..Style::default()
+                            }));
+                            ui.close_menu();
                         }
-                    }
+                        if ui.add_enabled(saved.is_some(), egui::Button::new("Pegar formato de texto")).clicked() {
+                            act = saved.map(PasteFormat);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for (label, op) in [
+                            ("Superíndice", Toggle(SUP)),
+                            ("Subíndice", Toggle(SUB)),
+                            ("Quitar formato", Reset),
+                        ] {
+                            if ui.button(label).clicked() {
+                                act = Some(op);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     ui.separator();
                     egui::ComboBox::from_id_salt(self.id.with("heading"))
-                        .width(132.)
+                        .width(if compact { 115. } else { 137. })
                         .selected_text(STYLES[active.heading as usize].0)
                         .show_ui(ui, |ui| {
                             for (i, (name, size)) in STYLES.iter().enumerate() {
@@ -1376,7 +1429,7 @@ impl Editor {
                         .on_hover_text("Estilo de párrafo");
                     let face_idx = (active.face as usize).min(crate::fonts::FACES.len() - 1);
                     egui::ComboBox::from_id_salt(self.id.with("face"))
-                        .width(180.)
+                        .width(if compact { 128. } else { 174. })
                         .height(430.)
                         .selected_text(crate::fonts::FACES[face_idx].name)
                         .show_ui(ui, |ui| {
@@ -1406,6 +1459,11 @@ impl Editor {
                             "Tipo de letra · {} familias disponibles",
                             crate::fonts::FACES.len()
                         ));
+                    if ui.add_enabled(active.size > 9, egui::Button::new("−").frame(false))
+                        .on_hover_text("Reducir un píxel").clicked()
+                    {
+                        act = Some(Size(active.size.saturating_sub(1).max(9)));
+                    }
                     egui::ComboBox::from_id_salt(self.id.with("size"))
                         .width(65.)
                         .selected_text(format!("{} px", active.size))
@@ -1424,14 +1482,17 @@ impl Editor {
                         })
                         .response
                         .on_hover_text("Tamaño del texto");
+                    if ui.add_enabled(active.size < 72, egui::Button::new("+").frame(false))
+                        .on_hover_text("Aumentar un píxel").clicked()
+                    {
+                        act = Some(Size(active.size.saturating_add(1).min(72)));
+                    }
                     ui.separator();
                     for (f, label, tip) in [
                         (B, RichText::new("N").strong(), "Negrita · Ctrl+B"),
                         (I, RichText::new("K").italics(), "Cursiva · Ctrl+I"),
                         (U, RichText::new("S").underline(), "Subrayado · Ctrl+U"),
-                        (S, RichText::new("T").strikethrough(), "Tachado"),
-                        (SUP, RichText::new("x²"), "Superíndice"),
-                        (SUB, RichText::new("x₂"), "Subíndice"),
+                        (S, RichText::new("T").strikethrough(), "Tachado · Ctrl+Mayús+X"),
                         (
                             MARK,
                             RichText::new("ab")
@@ -1441,7 +1502,8 @@ impl Editor {
                         ),
                     ] {
                         if ui
-                            .selectable_label(active.has(f), label.size(16.))
+                            .add_sized(egui::vec2(31., 31.),
+                                egui::SelectableLabel::new(active.has(f), label.size(16.)))
                             .on_hover_text(tip)
                             .clicked()
                         {
@@ -1454,7 +1516,8 @@ impl Editor {
                             .color(look::text(active.color))
                             .underline(),
                         |ui| {
-                            for (name, c) in [
+                            ui.small("Color de texto");
+                            let colors = [
                                 ("Tinta", INK),
                                 ("Azul", BLUE),
                                 ("Verde", Color32::from_rgb(10, 120, 87)),
@@ -1465,17 +1528,25 @@ impl Editor {
                                 ("Rosa", Color32::from_rgb(185, 33, 99)),
                                 ("Gris", Color32::from_rgb(97, 105, 121)),
                                 ("Negro", Color32::BLACK),
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        c == active.color,
-                                        RichText::new(name).color(look::text(c)),
-                                    )
-                                    .clicked()
-                                {
-                                    act = Some(Color(c));
-                                    ui.close_menu()
-                                }
+                                ("Marrón", Color32::from_rgb(125, 78, 40)),
+                                ("Índigo", Color32::from_rgb(67, 56, 202)),
+                            ];
+                            for row in colors.chunks(4) {
+                                ui.horizontal(|ui| {
+                                    for &(name, c) in row {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(30., 30.), egui::Sense::click());
+                                        if response.hovered() || c == active.color {
+                                            ui.painter().circle_stroke(rect.center(), 13.,
+                                                egui::Stroke::new(2., look::accent()));
+                                        }
+                                        ui.painter().circle_filled(rect.center(), 10., c);
+                                        if response.on_hover_text(name).clicked() {
+                                            act = Some(Color(c));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                             }
                         },
                     )
@@ -1501,7 +1572,7 @@ impl Editor {
                             }
                         })
                         .response
-                        .on_hover_text("Alineación del bloque de texto");
+                        .on_hover_text("Alineación del bloque · Ctrl+Mayús+L / E / R / J");
                     egui::ComboBox::from_id_salt(self.id.with("line"))
                         .width(74.)
                         .selected_text(format!("{} %", active.spacing))
@@ -1519,9 +1590,8 @@ impl Editor {
                         .on_hover_text("Interlineado del párrafo");
                     ui.separator();
                     for (action, label, tip) in [
-                        (List(false), "•  Lista", "Viñetas"),
-                        (List(true), "1.  Lista", "Numeración"),
-                        (Reset, "Tx", "Quitar formato"),
+                        (List(false), "•  Lista", "Viñetas · Ctrl+Mayús+8"),
+                        (List(true), "1.  Lista", "Numeración · Ctrl+Mayús+7"),
                     ] {
                         if ui
                             .selectable_label(false, label)
@@ -1535,7 +1605,7 @@ impl Editor {
             });
         act
     }
-    fn next_mail_item(&mut self) -> bool {
+    fn next_list_item(&mut self) -> bool {
         let at = self.page.sel.end;
         if !self.page.sel.is_empty() || self.page.paragraphs().end != at { return false; }
         let line = self.page.text.chars().take(at).collect::<String>();
@@ -1560,7 +1630,7 @@ impl Editor {
         use Action::*;
         let mut action = None;
         if self.focused(ui) && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter))
-            && self.next_mail_item() {
+            && self.next_list_item() {
             ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             self.focus_at(ui);
             return true;
@@ -1624,8 +1694,22 @@ impl Editor {
     }
     pub fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
-        if let Some(action) = self.toolbar(ui) {
+        let action = self.toolbar(ui);
+        if action.is_none() && !self.track_changes && self.focused(ui)
+            && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter))
+            && self.next_list_item()
+        {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            self.focus_at(ui);
+            changed = true;
+        }
+        if let Some(action) = action {
+            let collapsed = self.selection().is_empty();
             changed = self.apply(action);
+            if collapsed && matches!(action, Action::List(_)) {
+                let end = self.selection().end;
+                self.select_range(end..end);
+            }
             let mut state = TextEdit::load_state(ui.ctx(), self.id).unwrap_or_default();
             state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(self.page.sel.start),
@@ -1722,6 +1806,27 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn character_format_keeps_annotations_and_undo() {
+        let mut editor = Editor::new("café");
+        editor.select_range(0..4);
+        editor.page.styles[1].comment = 2;
+        editor.page.styles[1].change = 1;
+        editor.page.styles[0].flags = B;
+        editor.page.refresh();
+        assert!(editor.apply(Action::Toggle(B)));
+        assert!(editor.page.styles.iter().all(|style| style.has(B)));
+        assert!(editor.apply(Action::PasteFormat(Style {
+            flags: I, size: 23, link: 7, ..Style::default()
+        })));
+        assert_eq!(editor.page.styles[1].link, 0);
+        assert!(editor.apply(Action::Reset));
+        assert_eq!(editor.page.styles[1].comment, 2);
+        assert_eq!(editor.page.styles[1].change, 1);
+        assert!(editor.apply(Action::Undo));
+        assert_eq!(editor.page.styles[1].size, 23);
+    }
+
     #[test]
     fn edit_unicode() {
         let src = "<p>Hola <b>Ñú</b></p><p>Dos</p>";
@@ -1835,9 +1940,9 @@ fn mail_list_enter() {
         let mut e = Editor::new(first);
         let end = e.char_count();
         e.select_range(end..end);
-        assert!(e.next_mail_item());
+        assert!(e.next_list_item());
         assert_eq!(e.text(), format!("{first}\n{next}"));
-        assert!(e.next_mail_item());
+        assert!(e.next_list_item());
         assert_eq!(e.text(), format!("{first}\n"));
     }
 }

@@ -45,3 +45,26 @@ jobs:
             Brisa-Instalar-x64.exe
             downloads/v*/*.deb
             downloads/v*/*.tar.xz
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && contains(github.event.head_commit.message, '[publicar 1.6.13]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Brisa-*
+          merge-multiple: true
+      - name: Publicar los tres instaladores comprobados
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir packages
+          for name in Brisa-Instalar-x64.exe brisa_1.6.13_amd64.deb brisa-1.6.13-linux-x86_64.tar.xz; do
+            cp "$(find . -type f -name "$name" -not -path './packages/*' -print -quit)" packages/
+          done
+          cd packages
+          sha256sum *.exe *.deb *.tar.xz > SHA256SUMS
+          gh release create v1.6.13 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Brisa 1.6.13" --notes "Editor compacto, navegación entre páginas, biblioteca renovada y acciones rápidas de correo." *.exe *.deb *.tar.xz SHA256SUMS

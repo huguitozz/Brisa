@@ -716,25 +716,13 @@ impl Library {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut items: Vec<Value> = if !query.is_empty() && self.filter != 2 {
-            self.search_cache
-                .as_ref()
-                .map(|(_, results)| results.clone())
-                .unwrap_or_default()
-        } else {
-            self.list.clone().unwrap_or_default()
-        };
-        match self.sort {
-            1 => items.sort_by(|a, b| {
-                field(a, "title")
-                    .to_lowercase()
-                    .cmp(&field(b, "title").to_lowercase())
-            }),
-            2 => items.sort_by_key(|item| -item["words"].as_i64().unwrap_or_default()),
-            3 => items.sort_by(|a, b| field(b, "created").cmp(field(a, "created"))),
-            _ => {}
-        }
-        let custom_templates = self.templates.clone().unwrap_or_default();
+        let custom_templates = self.templates.as_deref().unwrap_or_default();
+        let all = self.list.as_deref().unwrap_or_default();
+        let counts = [
+            all.iter().filter(|v| v["trash"] != true).count(),
+            all.iter().filter(|v| v["trash"] != true && v["starred"] == true).count(),
+            all.iter().filter(|v| v["trash"] == true).count(),
+        ];
         egui::ScrollArea::vertical()
             .id_salt("doc_gallery")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -757,7 +745,7 @@ impl Library {
                             }
                         });
                         ui.add_space(12.);
-                        let cols = if ui.available_width() < 600. { 2 } else { 4 };
+                        let cols = if ui.available_width() < 680. { 2 } else { 4 };
                         let w = (ui.available_width() + ui.spacing().item_spacing.x) / cols as f32
                             - ui.spacing().item_spacing.x
                             - 1.;
@@ -774,7 +762,7 @@ impl Library {
                             ui.add_space(14.);
                             ui.label(RichText::new("Tus plantillas").strong());
                             ui.horizontal_wrapped(|ui| {
-                                for template in &custom_templates {
+                                for template in custom_templates {
                                     let Some(id) = template["id"].as_i64() else {
                                         continue;
                                     };
@@ -801,12 +789,13 @@ impl Library {
                             for (i, label) in
                                 ["Recientes", "Destacados", "Papelera"].iter().enumerate()
                             {
-                                if ui.selectable_value(&mut self.filter, i, *label).changed() {
+                                let title = RichText::new(format!("{label}  {}", counts[i])).strong();
+                                if ui.selectable_value(&mut self.filter, i, title).changed() {
                                     self.selected.clear();
                                     ui.ctx().request_repaint();
                                 }
                             }
-                            if self.filter==2 && ui.button("Vaciar papelera").clicked() {
+                            if self.filter == 2 && ui.add_enabled(counts[2] > 0, egui::Button::new("Vaciar papelera")).clicked() {
                                 self.confirm_delete=Some(-1);
                             }
                         });
@@ -869,8 +858,35 @@ impl Library {
                                     }
                                 });
                         });
-                        if !self.selected.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
+                        let source = if !query.is_empty() && self.filter != 2 {
+                            self.search_cache.as_ref().map(|(_, v)| v.as_slice()).unwrap_or_default()
+                        } else {
+                            all
+                        };
+                        let items = visible_documents(source, self.filter, &self.folder_filter,
+                            &self.tag_filter, &query, self.sort);
+                        let visible_ids: HashSet<_> = items.iter().map(|(id, _)| *id).collect();
+                        self.selected.retain(|id| visible_ids.contains(id));
+                        ui.horizontal_wrapped(|ui| {
+                            let mut checked = !items.is_empty() && self.selected.len() == items.len();
+                            if ui.add_enabled(!items.is_empty(),
+                                egui::Checkbox::new(&mut checked, format!("Seleccionar todos ({})", items.len())))
+                                .changed()
+                            {
+                                if checked {
+                                    self.selected = visible_ids;
+                                } else {
+                                    self.selected.clear();
+                                }
+                            }
+                            if !self.folder_filter.is_empty() || !self.tag_filter.is_empty() {
+                                if ui.button("Quitar filtros").clicked() {
+                                    self.folder_filter.clear();
+                                    self.tag_filter.clear();
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            if !self.selected.is_empty() {
                                 ui.label(format!("{} seleccionados", self.selected.len()));
                                 ui.menu_button("Exportar seleccionados", |ui| {
                                     for (ext, label) in [
@@ -890,8 +906,8 @@ impl Library {
                                 if ui.button("Limpiar selección").clicked() {
                                     self.selected.clear();
                                 }
-                            });
-                        }
+                            }
+                        });
                         ui.add_space(8.);
                         panel().inner_margin(egui::Margin::symmetric(14,3)).show(ui, |ui| {
                             let slot=ui.id().with("doc_tab_fade");
@@ -904,47 +920,16 @@ impl Library {
                             ui.multiply_opacity(0.65+0.35*crate::motion(ui.ctx(),start,0.14));
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.;
-                            let mut count = 0;
-                            for item in &items {
-                                let trash = item["trash"] == true;
-                                let star = item["starred"] == true;
-                                if trash != (self.filter == 2) || self.filter == 1 && !star {
-                                    continue;
-                                }
-                                if !self.folder_filter.is_empty()
-                                    && field(item, "folder") != self.folder_filter
-                                {
-                                    continue;
-                                }
-                                if !self.tag_filter.is_empty()
-                                    && !field(item, "tags")
-                                        .split(',')
-                                        .any(|tag| tag.trim() == self.tag_filter)
-                                {
-                                    continue;
-                                }
-                                let title = field(item, "title");
-                                let preview = field(item, "preview");
-                                if self.filter == 2
-                                    && !query.is_empty()
-                                    && !title.to_lowercase().contains(&query)
-                                    && !preview.to_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
-                                let Some(id) = item["id"].as_i64() else {
-                                    continue;
-                                };
-                                count += 1;
+                            for (id, item) in items.iter().copied() {
                                 if let Some(selected) =
                                     ui.push_id(id, |ui| document_row(ui, item, id, self.selected.contains(&id))).inner
                                 {
                                     action = Some(selected);
                                 }
                             }
-                            if count == 0 {
+                            if items.is_empty() {
                                 ui.add_space(16.);
-                                ui.label(if !query.is_empty() {
+                                ui.label(if !query.is_empty() || !self.folder_filter.is_empty() || !self.tag_filter.is_empty() {
                                     "No hay coincidencias."
                                 } else {
                                     [
@@ -1147,6 +1132,7 @@ impl Library {
                 Ok(true) => {
                     self.open = None;
                     self.list = None;
+                    self.search_cache = None;
                     ui.ctx().request_repaint();
                     Ok(())
                 }
@@ -1161,6 +1147,38 @@ impl Library {
         }
     }
 }
+// Keep only references to matching documents. A preview or a large template
+// should not have to be cloned for each frame of an animation.
+fn visible_documents<'a>(
+    source: &'a [Value],
+    filter: usize,
+    folder: &str,
+    tag: &str,
+    query: &str,
+    sort: usize,
+) -> Vec<(i64, &'a Value)> {
+    let mut items: Vec<_> = source.iter().filter_map(|item| {
+        let trashed = item["trash"] == true;
+        if trashed != (filter == 2)
+            || filter == 1 && item["starred"] != true
+            || !folder.is_empty() && field(item, "folder") != folder
+            || !tag.is_empty() && !field(item, "tags").split(',').any(|t| t.trim() == tag)
+            || trashed && !query.is_empty() && !["title", "preview"].iter()
+                .any(|k| field(item, k).to_lowercase().contains(query))
+        {
+            return None;
+        }
+        Some((item["id"].as_i64()?, item))
+    }).collect();
+    match sort {
+        1 => items.sort_by_cached_key(|(_, item)| field(item, "title").to_lowercase()),
+        2 => items.sort_by_key(|(_, item)| std::cmp::Reverse(item["words"].as_i64().unwrap_or_default())),
+        3 => items.sort_by(|(_, a), (_, b)| field(b, "created").cmp(field(a, "created"))),
+        _ => {}
+    }
+    items
+}
+
 fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Action> {
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 64.), egui::Sense::click());
@@ -1169,7 +1187,9 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Ac
     }
     let p = ui.painter_at(r);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.hovered() {
+    if selected {
+        p.rect_filled(r, 9., look::soft());
+    } else if response.hovered() {
         p.rect_filled(r, 9., look::hover());
     }
     p.line_segment(
@@ -1189,11 +1209,19 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Ac
     let ui = &mut child;
     ui.spacing_mut().item_spacing.y = 4.;
     let roomy = ui.available_width() > 610.;
-    let width = (ui.available_width() - if roomy { 415. } else { 254. }).max(40.);
+    let width = (ui.available_width() - if roomy { 434. } else { 264. }).max(40.);
     let preview = field(item, "preview");
     let mut checked = selected;
     if ui.checkbox(&mut checked, "").changed() {
         action = Some(Action::Toggle(id));
+    }
+    if roomy {
+        let (icon, _) = ui.allocate_exact_size(vec2(24., 30.), egui::Sense::hover());
+        p.rect_filled(icon, 4., BLUE);
+        for (i, len) in [14., 14., 9.].iter().enumerate() {
+            let start = icon.min + vec2(5., 9. + i as f32 * 5.);
+            p.line_segment([start, start + vec2(*len, 0.)], (1.6, Color32::WHITE));
+        }
     }
     ui.vertical(|ui| {
         ui.set_width(width);
@@ -1217,7 +1245,9 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Ac
         .copied()
         .collect::<Vec<_>>()
         .join(" · ");
-        let preview_owned = if preview.is_empty() {
+        let preview_owned = if preview.is_empty() && !meta.is_empty() {
+            meta
+        } else if preview.is_empty() {
             "Documento vacío".to_owned()
         } else if meta.is_empty() {
             preview.to_owned()
@@ -1291,80 +1321,66 @@ fn document_row(ui: &mut Ui, item: &Value, id: i64, selected: bool) -> Option<Ac
 }
 
 fn card(ui: &mut Ui, i: usize, w: f32) -> bool {
-    let (r, response) = ui.allocate_exact_size(vec2(w, 130.), egui::Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(response.id, response.hovered(), 0.16);
-    // Keep the entire animated card inside its hit area.
-    let r = egui::Rect::from_min_max(
-        r.min + vec2(0., 4. * (1. - hover)),
-        r.max - vec2(0., 4. * hover),
-    );
-    let p = ui.painter();
-    let accent = BLUE;
-    p.rect_filled(
-        r,
-        12.,
-        if response.hovered() {
-            accent
-        } else {
-            look::panel()
-        },
-    );
-    let bg = look::choose(Color32::from_rgb(224, 236, 255), Color32::from_rgb(31, 57, 99));
-    let top = egui::Rect::from_min_max(r.min + vec2(2., 2.), r.max - vec2(2., 36.));
-    p.rect_filled(top, 10., bg);
+    let (r, response) = ui.allocate_exact_size(vec2(w, 146.), egui::Sense::click());
+    let active = response.hovered() || response.has_focus();
+    let hover = ui.ctx().animate_bool_with_time(response.id, active, 0.14);
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 14., crate::mix(look::line()..=look::accent(), hover));
+    p.rect_filled(r.shrink(1.5), 13., look::panel());
+    let top = egui::Rect::from_min_max(r.min + vec2(3., 3.), r.max - vec2(3., 49.));
+    p.rect_filled(top, 11., crate::mix(look::hover()..=look::soft(), hover));
     let mid = top.center();
     if i == 0 {
-        for offset in [vec2(13., 0.), vec2(0., 13.)] {
-            p.line_segment([mid - offset, mid + offset], (2.5, look::accent()));
+        p.circle_filled(mid, 22. + 2. * hover, BLUE);
+        for offset in [vec2(10., 0.), vec2(0., 10.)] {
+            p.line_segment([mid - offset, mid + offset], (2.5, Color32::WHITE));
         }
     } else {
-        let paper =
-            egui::Rect::from_center_size(mid + vec2(0., 8.), vec2((w * 0.66).min(118.), 72.));
-        p.rect_filled(paper, 4., Color32::WHITE);
-        for (n, scale) in [0.55, 0.92, 0.76, 0.85].iter().enumerate() {
-            let start = paper.min + vec2(10., 15. + n as f32 * 12.);
-            p.rect_filled(
-                egui::Rect::from_min_size(
-                    start,
-                    vec2((paper.width() - 20.) * scale, if n == 0 { 5. } else { 3. }),
-                ),
-                1.,
-                if n == 0 {
-                    accent
-                } else {
-                    Color32::from_rgb(214, 221, 235)
-                },
-            );
+        let paper = egui::Rect::from_center_size(mid, vec2((w * 0.68).min(118.), 72.));
+        p.rect_filled(paper.translate(vec2(0., 2.)), 5., Color32::from_black_alpha(20));
+        p.rect_filled(paper, 5., Color32::WHITE);
+        let width = paper.width() - 20.;
+        let origin = paper.min + vec2(10., 11.);
+        let gray = Color32::from_rgb(196, 209, 229);
+        let bar = |x, y, w, h, color| {
+            let pos = origin + vec2(x, y);
+            p.rect_filled(egui::Rect::from_min_size(pos, vec2(w, h)), 1., color);
+        };
+        bar(0., 0., width * 0.56, 5., BLUE);
+        match i {
+            1 => {
+                for (line, scale) in [1., 0.86, 0.55, 0.96, 0.72].iter().enumerate() {
+                    bar(0., 13. + line as f32 * 8., width * scale, 2.5,
+                        if line == 2 { BLUE } else { gray });
+                }
+            }
+            2 => {
+                for col in 0..3 {
+                    let x = col as f32 * width / 3.;
+                    bar(x, 14., width / 3. - 2., 7., Color32::from_rgb(148, 183, 252));
+                    for row in 0..3 {
+                        bar(x, 23. + row as f32 * 9., width / 3. - 2., 7., gray);
+                    }
+                }
+            }
+            _ => {
+                for row in 0..3 {
+                    let y = 14. + row as f32 * 13.;
+                    bar(0., y, 7., 7., BLUE);
+                    bar(12., y + 2., (width - 12.) * (1. - row as f32 * 0.1), 3., gray);
+                }
+            }
         }
     }
-    let label_color = if response.hovered() {
-        Color32::WHITE
-    } else {
-        look::ink()
-    };
-    p.text(
-        pos2(r.center().x, r.bottom() - 24.),
-        egui::Align2::CENTER_CENTER,
-        TEMPLATES[i].0,
-        egui::FontId::proportional(15.),
-        label_color,
-    );
-    p.text(
-        pos2(r.center().x, r.bottom() - 9.),
-        egui::Align2::CENTER_CENTER,
-        TEMPLATES[i].1,
-        egui::FontId::proportional(10.5),
-        if response.hovered() {
-            Color32::WHITE
-        } else {
-            look::muted()
-        },
-    );
+    p.text(pos2(r.center().x, r.bottom() - 33.), egui::Align2::CENTER_CENTER,
+        TEMPLATES[i].0, egui::FontId::proportional(16.), look::ink());
+    let short = ["Desde cero", "Clase y repaso", "Plan e hitos", "Acta y tareas"];
+    p.text(pos2(r.center().x, r.bottom() - 14.), egui::Align2::CENTER_CENTER,
+        if w >= 235. { TEMPLATES[i].1 } else { short[i] },
+        egui::FontId::proportional(12.), look::muted());
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Crear desde la plantilla {}", TEMPLATES[i].0))
+        .on_hover_text(format!("{} · {}", TEMPLATES[i].0, TEMPLATES[i].1))
         .clicked()
 }
 
@@ -1497,4 +1513,23 @@ fn document_row_hit_targets() {
         click(r.right_center() - vec2(78., 0.)),
         Some(Action::Patch(_))
     ));
+}
+
+#[test]
+fn gallery_filters_and_sorting() {
+    let docs = [
+        json!({"id":1,"title":"Zeta","folder":"Curso","tags":"mates, física","words":4}),
+        json!({"id":2,"title":"alfa","starred":true,"folder":"Curso","words":9}),
+        json!({"id":3,"title":"Borrador","trash":true,"preview":"Física"}),
+    ];
+    let ids = |filter, folder, tag, query, sort| {
+        visible_documents(&docs, filter, folder, tag, query, sort)
+            .into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(0, "", "", "", 1), vec![2, 1]);
+    assert_eq!(ids(0, "", "", "", 2), vec![2, 1]);
+    assert_eq!(ids(0, "Curso", "física", "", 0), vec![1]);
+    assert_eq!(ids(1, "", "", "", 0), vec![2]);
+    assert_eq!(ids(2, "", "", "física", 0), vec![3]);
+    assert!(ids(2, "", "", "otro", 0).is_empty());
 }

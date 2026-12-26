@@ -425,6 +425,7 @@ pub struct Editor {
     spell_open: bool,
     zoom: f32,
     page_count: usize,
+    visible_page: usize,
     cursor_page: Option<(usize,usize)>,
     suggestions: HashMap<(Lang, String), Vec<String>>,
     setup: PageSetup,
@@ -729,6 +730,7 @@ impl Editor {
             spell_open: false,
             zoom: 1.,
             page_count: 1,
+            visible_page: 0,
             cursor_page: None,
             suggestions: HashMap::new(),
             setup,
@@ -1766,6 +1768,7 @@ impl Editor {
         }
         self.pointer_down = down;
         let before = self.blocks.clone();
+        let mut jump_to = None;
         let mut undo_click = false;
         let mut redo_click = false;
         let dropping = ui.input(|i| !i.raw.hovered_files.is_empty());
@@ -1795,14 +1798,15 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().interact_size.y = 26.;
-                    ui.label(RichText::new("Insertar").strong().color(look::accent()));
+                    ui.menu_button(RichText::new("Insertar").strong().color(look::accent()), |ui| {
+                        ui.set_min_width(175.);
                     if ui
                         .button("Texto")
                         .on_hover_text("Nuevo bloque de texto")
                         .clicked()
                     {
                         self.insert(Block::Text(Text::new("")));
-                        changed = true
+                        changed = true; ui.close_menu();
                     }
                     ui.menu_button("Tabla", |ui| {
                         ui.label("Filas y columnas");
@@ -1832,7 +1836,7 @@ impl Editor {
                         .on_hover_text("Insertar PNG o JPEG desde el equipo")
                         .clicked()
                     {
-                        self.warning.clear();
+                        ui.close_menu(); self.warning.clear();
                         match self.pick() {
                             Ok(v) => changed |= v,
                             Err(e) => self.warning = e.to_string(),
@@ -1844,7 +1848,7 @@ impl Editor {
                         .clicked()
                     {
                         self.insert(Block::Task(false, String::new()));
-                        changed = true
+                        changed = true; ui.close_menu();
                     }
                     if ui
                         .button("Salto de página")
@@ -1852,29 +1856,32 @@ impl Editor {
                         .clicked()
                     {
                         self.insert(Block::PageBreak);
-                        changed = true
+                        changed = true; ui.close_menu();
                     }
                     if ui.button("Índice").clicked() {
                         self.insert(Block::Toc);
-                        changed = true;
+                        changed = true; ui.close_menu();
                     }
                     if ui.button("Bibliografía").clicked() {
                         self.insert(Block::Bibliography);
-                        changed = true;
+                        changed = true; ui.close_menu();
                     }
                     if ui.button("Sección").on_hover_text("Nueva sección con su propia página").clicked() {
                         self.insert(Block::SectionBreak(self.setup.clone()));
-                        changed = true;
+                        changed = true; ui.close_menu();
                     }
-                    ui.separator();
+                    });
+                    ui.menu_button("Herramientas", |ui| {
+                        ui.set_min_width(190.);
+
                     if ui.selectable_label(self.search_open, "Buscar").clicked() {
-                        self.search_open = !self.search_open;
+                        self.search_open = !self.search_open; ui.close_menu();
                     }
                     if ui.selectable_label(self.outline_open, "Esquema").clicked() {
-                        self.outline_open = !self.outline_open;
+                        self.outline_open = !self.outline_open; ui.close_menu();
                     }
                     if ui.selectable_label(self.page_open, "Página").clicked() {
-                        self.page_open = !self.page_open;
+                        self.page_open = !self.page_open; ui.close_menu();
                     }
                     if ui
                         .selectable_label(
@@ -1883,12 +1890,12 @@ impl Editor {
                         )
                         .clicked()
                     {
-                        self.comments_open = !self.comments_open;
+                        self.comments_open = !self.comments_open; ui.close_menu();
                     }
                     if ui.selectable_label(self.references_open, "Referencias").clicked() {
-                        self.references_open = !self.references_open;
+                        self.references_open = !self.references_open; ui.close_menu();
                     }
-                    ui.separator();
+
                     let spell_label = if !self.spell_on {
                         "Corrector: apagado".to_string()
                     } else if spell_errors > 0 {
@@ -1901,24 +1908,8 @@ impl Editor {
                         .on_hover_text("Idioma del corrector, errores y sugerencias")
                         .clicked()
                     {
-                        self.spell_open = !self.spell_open;
+                        self.spell_open = !self.spell_open; ui.close_menu();
                     }
-                    ui.menu_button(format!("Zoom {} %", (self.zoom * 100.) as i32), |ui| {
-                        for zoom in [0.75, 0.9, 1., 1.15] {
-                            if ui
-                                .selectable_value(
-                                    &mut self.zoom,
-                                    zoom,
-                                    format!("{} %", (zoom * 100.) as i32),
-                                )
-                                .clicked()
-                            {
-                                ui.close_menu()
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Tamaño de la página en pantalla");
                     ui.menu_button("Márgenes", |ui| {
                         for (m, label) in [(24, "Estrechos"), (56, "Normales"), (84, "Amplios")] {
                             if ui.selectable_value(&mut self.margin, m, label).clicked() {
@@ -1930,6 +1921,7 @@ impl Editor {
                     })
                     .response
                     .on_hover_text("Márgenes de la vista");
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(!self.undo.is_empty(), egui::Button::new("Deshacer"))
@@ -1951,18 +1943,38 @@ impl Editor {
                         self.blocks.insert(self.active, b);
                         changed = true
                     }
-                    ui.small(format!(
-                        "{} palabras  ·  {} caracteres  ·  {} {}  ·  ~{} min de lectura",
-                        self.words,
-                        self.chars,
-                        self.page_count,
-                        if self.page_count == 1 {
-                            "página"
-                        } else {
-                            "páginas"
-                        },
-                        (self.words / 200).max(1)
-                    ));
+                    ui.separator();
+                    ui.menu_button(format!("Zoom {} %", (self.zoom * 100.) as i32), |ui| {
+                        for zoom in [0.75, 0.9, 1., 1.15] {
+                            if ui
+                                .selectable_value(
+                                    &mut self.zoom,
+                                    zoom,
+                                    format!("{} %", (zoom * 100.) as i32),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu()
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Tamaño de la página en pantalla");
+                    let shown = self.visible_page.min(self.page_count.saturating_sub(1));
+                    ui.menu_button(format!("Página {} de {}", shown + 1, self.page_count), |ui| {
+                        egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                            for n in 0..self.page_count {
+                                if ui.selectable_label(n == shown, format!("Página {}", n + 1)).clicked() {
+                                    jump_to = Some(n);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                    ui.menu_button(format!("{} palabras", self.words), |ui| {
+                        ui.label(format!("{} caracteres", self.chars));
+                        ui.label(format!("Lectura · {} min", self.words.div_ceil(200).max(1)));
+                    });
                 });
             });
         let mut history_action = false;
@@ -2170,6 +2182,14 @@ impl Editor {
                     for (page_index, page) in pages.iter().enumerate() {
                         if page_index > 0 {
                             ui.add_space(18.);
+                        }
+                        let top = ui.cursor().top();
+                        let guide = ui.clip_rect().top() + ui.clip_rect().height() * 0.35;
+                        if page_index == 0 || top <= guide {
+                            self.visible_page = page_index;
+                        }
+                        if jump_to == Some(page_index) {
+                            ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, vec2(1., 1.)), Some(egui::Align::Min));
                         }
                         let setup = &setups[page_index];
                         let (page_w, page_h, content_w, content_h) =
