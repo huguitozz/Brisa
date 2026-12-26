@@ -45,6 +45,8 @@ jobs:
           cargo build --release --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           (Get-Content instalar.nsi -Raw).Replace('target\x86_64-pc-windows-gnu\release','target\release') | Set-Content instalar.nsi -Encoding utf8BOM
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" instalar.nsi
       - uses: actions/upload-artifact@v4
         with:
