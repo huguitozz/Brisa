@@ -1,0 +1,47 @@
+name: Brisa Desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**', 'Cargo.*', '.github/workflows/desktop.yml', 'packaging/**', 'instalar.nsi']
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Obtener la revisión exacta
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git sparse-checkout init --cone
+          git sparse-checkout set src assets fonts dicts packaging
+          git fetch --depth 1 --filter=blob:none origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y libdbus-1-dev libssl-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked
+      - if: runner.os == 'Linux'
+        run: bash packaging/linux.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-Content instalar.nsi -Raw).Replace('target\x86_64-pc-windows-gnu\release','target\release') | Set-Content instalar.nsi -Encoding utf8BOM
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" instalar.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Brisa-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            Brisa-Instalar-x64.exe
+            downloads/v*/*.deb
+            downloads/v*/*.tar.xz
