@@ -2,17 +2,26 @@
 <h1 align="center">Brisa</h1>
 <p align="center">Correo y documentos locales para Windows y Linux · Rust · SQLite</p>
 
-## Descargar Brisa 1.6.12
+## Descargar Brisa 1.6.13
+
+[Todos los instaladores y sumas de verificación](https://github.com/huguitozz/Brisa/releases/tag/v1.6.13)
 
 | Sistema x64 | Descarga | Instalación |
 | --- | --- | --- |
-| Windows | [Descargar instalador EXE (64 bits)](https://github.com/huguitozz/Brisa/releases/download/v1.6.12/Brisa-Instalar-x64.exe) | Abre el archivo descargado y sigue el asistente de instalación. Instalación por usuario, sin firma digital. |
-| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.12_amd64.deb`. |
-| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
+| Windows | [Descargar instalador EXE (64 bits)](https://github.com/huguitozz/Brisa/releases/download/v1.6.13/Brisa-Instalar-x64.exe) | Abre el archivo descargado y sigue el asistente de instalación. Instalación por usuario, sin firma digital. |
+| Ubuntu 24.04 o Debian 13 | [Descargador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.13/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh --deb`, después `sudo apt install ./brisa_1.6.13_amd64.deb`. |
+| Arch, Fedora y otros Linux compatibles | [Instalador Linux](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.13/instalar-brisa-linux.sh) | `bash instalar-brisa-linux.sh` (sin sudo). Usa `--descargar` si solo quieres guardar el TAR.XZ. |
 
-El instalador de Windows se descarga completo desde Releases. Los descargadores de respaldo ([Windows PowerShell](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.12/descargar-brisa-windows.ps1) y Linux) reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.12/chunks](downloads/v1.6.12/chunks).
+El instalador de Windows se descarga completo desde Releases. Los descargadores de respaldo ([Windows PowerShell](https://raw.githubusercontent.com/huguitozz/Brisa/main/downloads/v1.6.13/descargar-brisa-windows.ps1) y Linux) reconstruyen el paquete de tres partes y verifican su SHA-256 antes de copiarlo o instalarlo. Las partes están en [downloads/v1.6.13/chunks](downloads/v1.6.13/chunks).
 
-Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.12/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+Linux requiere glibc 2.39 o posterior, OpenSSL 3, D-Bus y un entorno gráfico con OpenGL (Wayland o X11). El paquete DEB declara estas dependencias; en el TAR.XZ deben estar instaladas en el sistema. Para verificar una descarga compara su [SHA-256](downloads/v1.6.13/SHA256SUMS) con el resultado de `Get-FileHash .\Brisa-Instalar-x64.exe` en PowerShell o `sha256sum nombre-del-archivo` en Linux.
+
+## Novedades de la versión 1.6.13
+
+- **Documentos**. Usa el selector de página para desplazarte por un texto largo. En **Insertar** encontrarás tablas, imágenes, tareas, saltos, índices y bibliografías. **Herramientas** reúne el esquema, los comentarios, las referencias, los márgenes y el corrector.
+- **Formato**. Copia el estilo de un fragmento y aplícalo a otro bloque. Puedes ajustar el tamaño de letra de píxel en píxel y cambiar el color con la paleta. Intro continúa las listas cuando el seguimiento de cambios está desactivado.
+- **Biblioteca**. Nuevas tarjetas de plantillas, recuento por pestañas y selección de todos los documentos que coinciden con los filtros.
+- **Correo**. Filtros plegables, contador de adjuntos y botón para cambiar el estado de lectura sin abrir el mensaje.
 
 ## Novedades de la versión 1.6.12
 
