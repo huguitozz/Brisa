@@ -1,4 +1,6 @@
-BRISA 1.6.12  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+BRISA 1.6.13  |  CORREO Y DOCUMENTOS PARA WINDOWS Y LINUX X64
+
+En Documentos, pulsa el número de página para saltar a otra hoja. Abre Insertar para añadir tablas o imágenes y Herramientas para consultar el esquema, revisar la ortografía o ajustar márgenes. En Formato puedes copiar y pegar el estilo de texto entre bloques.
 
 Instalar y actualizar
 ---------------------
